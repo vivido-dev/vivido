@@ -62,6 +62,12 @@ impl PaneHost for NativePaneHost {
 
     fn move_pane(&self, processor: &mut Processor, pane: WindowId, rect: PhysicalRect) {
         if let Some(pane) = processor.window_mut(pane) {
+            if let Err(error) = pane.set_host_scale_factor(self.chrome.scale_factor()) {
+                log::warn!(
+                    "Could not apply the shell display scale to its terminal pane: {}",
+                    error.message
+                );
+            }
             pane.display.window.set_outer_position(PhysicalPosition::new(rect.x, rect.y));
         }
         processor.resize_embedded_window(pane, PhysicalSize::new(rect.width, rect.height));
