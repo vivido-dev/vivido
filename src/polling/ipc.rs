@@ -3163,64 +3163,22 @@ fn write_json_to<W: Write>(output: &mut W, value: &Value) -> io::Result<()> {
     output.write_all(b"\n")
 }
 
-/// Directory for the IPC socket file.
-#[cfg(all(unix, not(target_os = "macos")))]
-pub fn socket_dir() -> PathBuf {
-    xdg::BaseDirectories::with_prefix("vivido")
-        .get_runtime_directory()
-        .map(ToOwned::to_owned)
-        .ok()
-        .and_then(private_socket_dir)
-        .unwrap_or_else(env::temp_dir)
-}
-
-/// Hold the socket directory to the same standard `crate::session` holds a runtime root to.
-///
-/// The socket inside it injects input and reads screen content, so the 0600 mode `bind_socket`
-/// sets is not the whole defence: a directory another user can write to lets the socket be
-/// replaced wholesale rather than read. A directory Vivido has to create is therefore created
-/// owner-only rather than at the umask's discretion, and one that already exists is used only if
-/// it is this user's and closed to everyone else — otherwise discovery falls back to the temporary
-/// directory, where the socket mode and the peer check still stand. A path Vivido does not own is
-/// never modified, only declined.
-#[cfg(all(unix, not(target_os = "macos")))]
-fn private_socket_dir(path: PathBuf) -> Option<PathBuf> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
-    if !path.exists() {
-        fs::create_dir_all(&path).ok()?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).ok()?;
-    }
-    let metadata = fs::symlink_metadata(&path).ok()?;
-    if metadata.file_type().is_symlink()
-        || !metadata.is_dir()
-        || metadata.uid() != effective_uid()
-        || metadata.mode() & 0o077 != 0
-    {
-        warn!("declining IPC socket directory {}: it is not owner-only", path.display());
-        return None;
-    }
-    Some(path)
-}
-
 #[cfg(unix)]
 fn effective_uid() -> u32 {
     // SAFETY: geteuid has no preconditions and cannot fail.
     unsafe { libc::geteuid() }
 }
 
-/// Directory for the IPC socket file.
-#[cfg(target_os = "macos")]
-pub fn socket_dir() -> PathBuf {
-    env::temp_dir()
-}
-
 /// Default endpoint for a windowed instance.
 #[cfg(unix)]
 pub fn default_endpoint() -> PathBuf {
-    let mut path = socket_dir();
-    path.push(format!("{}-{}.sock", socket_prefix(), std::process::id()));
-    path
+    let parent = env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    crate::session::unix_runtime_path(parent.as_deref()).join(default_endpoint_name())
+}
+
+#[cfg(unix)]
+pub(super) fn default_endpoint_name() -> String {
+    format!("{}-{}.sock", socket_prefix(), std::process::id())
 }
 
 /// Default endpoint for a windowed Windows instance.
@@ -3232,9 +3190,8 @@ pub fn default_endpoint() -> PathBuf {
 /// Connect, refusing a socket that belongs to another user.
 ///
 /// The transport authenticates the peer's uid from both ends once a connection exists, so this is
-/// the check that runs *before* one does: a socket another user planted where Vivido looks — macOS
-/// still discovers them in the shared `env::temp_dir()` — is declined without a byte being written
-/// to it, and reported as what it is rather than as a protocol failure.
+/// the check that runs before one does. Explicit overrides and discovery both verify ownership
+/// before sending a protocol frame.
 fn connect_checked(path: &Path) -> io::Result<LocalStream> {
     #[cfg(unix)]
     require_socket_owner(path)?;
@@ -3242,8 +3199,8 @@ fn connect_checked(path: &Path) -> io::Result<LocalStream> {
 }
 
 #[cfg(unix)]
-fn require_socket_owner(path: &Path) -> io::Result<()> {
-    use std::os::unix::fs::MetadataExt;
+pub(crate) fn require_socket_owner(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
     let metadata = fs::symlink_metadata(path)?;
     let owner = effective_uid();
@@ -3252,6 +3209,9 @@ fn require_socket_owner(path: &Path) -> io::Result<()> {
             ErrorKind::PermissionDenied,
             format!("IPC socket {} is not owned by uid {owner}", path.display()),
         ));
+    }
+    if !metadata.file_type().is_socket() {
+        return Err(IoError::new(ErrorKind::InvalidInput, "IPC endpoint is not a socket"));
     }
     Ok(())
 }
@@ -3293,7 +3253,7 @@ fn find_socket(socket_path: Option<PathBuf>, target: Option<&str>) -> io::Result
     #[cfg(unix)]
     let mut candidates = Vec::new();
     #[cfg(unix)]
-    for entry in fs::read_dir(socket_dir())?.filter_map(Result::ok) {
+    for entry in fs::read_dir(crate::session::runtime_root()?)?.filter_map(Result::ok) {
         let path = entry.path();
         let prefix = socket_prefix();
         if path
@@ -4403,8 +4363,7 @@ mod tests {
 
     /// A socket belonging to somebody else is declined before a byte is written to it.
     ///
-    /// On macOS the sockets are discovered in a shared `env::temp_dir()`, so a path where Vivido
-    /// looks is not proof of who put it there.
+    /// Explicit endpoint overrides also undergo ownership verification.
     #[test]
     #[cfg(unix)]
     fn a_socket_owned_by_another_user_is_refused_before_connecting() {
@@ -4412,7 +4371,7 @@ mod tests {
 
         let directory = tempfile::tempdir().unwrap();
         let ours = directory.path().join("ours.sock");
-        std::fs::File::create(&ours).unwrap();
+        let _listener = std::os::unix::net::UnixListener::bind(&ours).unwrap();
         require_socket_owner(&ours).expect("a path this user owns is accepted");
 
         // Faking a peer uid needs privileges this runner may not have; an existing path owned by
@@ -4428,40 +4387,6 @@ mod tests {
         let error =
             require_socket_owner(theirs).expect_err("a socket owned by another user is refused");
         assert_eq!(error.kind(), ErrorKind::PermissionDenied);
-    }
-
-    /// A directory Vivido has to create for its sockets is owner-only whatever the umask says.
-    #[test]
-    #[cfg(all(unix, not(target_os = "macos")))]
-    fn the_socket_directory_vivido_creates_is_owner_only() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("runtime");
-
-        // SAFETY: umask has no preconditions. It is process-wide, so it is restored at once.
-        let previous = unsafe { libc::umask(0) };
-        let created = private_socket_dir(path.clone());
-        // SAFETY: restore this process-wide scalar mask; the test holds its umask guard.
-        unsafe { libc::umask(previous) };
-
-        assert_eq!(created, Some(path.clone()));
-        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o700);
-    }
-
-    /// One that anybody else can write to is declined rather than trusted or rewritten.
-    #[test]
-    #[cfg(all(unix, not(target_os = "macos")))]
-    fn a_socket_directory_open_to_others_is_declined() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("shared");
-        fs::create_dir(&path).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o777)).unwrap();
-
-        assert_eq!(private_socket_dir(path.clone()), None);
-        assert_eq!(
-            path.metadata().unwrap().permissions().mode() & 0o777,
-            0o777,
-            "a directory Vivido does not own is left exactly as it was found"
-        );
     }
 
     #[test]

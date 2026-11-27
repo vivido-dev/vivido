@@ -63,7 +63,10 @@ impl IoListener {
 
         // Create socket listener for IPC messages.
         let (ipc_socket_path, ipc_listener) = if config.ipc_socket() {
-            let ipc_socket_path = options.socket.clone().unwrap_or_else(ipc::default_endpoint);
+            let ipc_socket_path = match &options.socket {
+                Some(path) => path.clone(),
+                None => crate::session::runtime_root()?.join(ipc::default_endpoint_name()),
+            };
             let ipc_listener = IpcListener::new(options, event_proxy.clone(), &ipc_socket_path)?;
             (Some(ipc_socket_path), Some(ipc_listener))
         } else {

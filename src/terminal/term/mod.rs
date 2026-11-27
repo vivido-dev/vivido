@@ -476,6 +476,9 @@ impl TermDamageState {
 
 /// Terminal parser state, visible grid, scrollback, modes, and event listener.
 pub struct Term<T> {
+    /// The native macOS text document includes retained rows beyond viewport damage.
+    #[cfg(target_os = "macos")]
+    accessibility_content_dirty: bool,
     /// Terminal focus controlling the cursor shape.
     pub is_focused: bool,
 
@@ -804,6 +807,8 @@ impl<T> Term<T> {
         }
 
         Term {
+            #[cfg(target_os = "macos")]
+            accessibility_content_dirty: true,
             inactive_grid,
             styles: StyleTable::default(),
             scroll_region,
@@ -891,6 +896,7 @@ impl<T> Term<T> {
     where
         T: EventListener,
     {
+        self.invalidate_accessibility_content();
         // The scanner moves out of `self` so its borrowed spans can be handed straight to the
         // parser, which needs `&mut self` for the same terminal.
         let mut scanner = mem::take(&mut self.dcs_scanner);
@@ -1024,7 +1030,22 @@ impl<T> Term<T> {
 
     #[inline]
     fn mark_fully_damaged(&mut self) {
+        self.invalidate_accessibility_content();
         self.damage.full = true;
+    }
+
+    /// Invalidate once per parser batch or local grid mutation, independently of rendering.
+    #[inline]
+    pub(crate) fn invalidate_accessibility_content(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            self.accessibility_content_dirty = true;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn take_accessibility_content_dirty(&mut self) -> bool {
+        mem::take(&mut self.accessibility_content_dirty)
     }
 
     /// Set new options for the [`Term`].
@@ -1328,6 +1349,7 @@ impl<T> Term<T> {
 
     /// Mutable access to the styles this terminal's cells refer to.
     pub fn styles_mut(&mut self) -> &mut StyleTable {
+        self.invalidate_accessibility_content();
         &mut self.styles
     }
 
@@ -1384,9 +1406,14 @@ impl<T> Term<T> {
             update(style);
             return;
         }
-        let previous = self.template_style();
-        let mut style = previous.clone();
+        let mut style = self.template_style().clone();
         update(&mut style);
+        self.set_template_style(style);
+    }
+
+    #[inline]
+    fn set_template_style(&mut self, style: Style) {
+        let previous = self.template_style();
         if style == *previous {
             return;
         }
@@ -1435,6 +1462,7 @@ impl<T> Term<T> {
 
     /// Mutable access to the raw grid data structure.
     pub fn grid_mut(&mut self) -> &mut Grid<Cell> {
+        self.invalidate_accessibility_content();
         &mut self.grid
     }
 
@@ -1483,6 +1511,7 @@ impl<T> Term<T> {
         self.scroll_region = Line(0)..Line(self.screen_lines() as i32);
 
         // Resize damage information.
+        self.invalidate_accessibility_content();
         self.damage.resize(num_cols, num_lines);
     }
 
@@ -3078,7 +3107,7 @@ impl<T: EventListener> Handler for Term<T> {
     #[inline]
     fn finish_attributes(&mut self) {
         if let Some(style) = self.pending_style.take() {
-            self.update_template_style(|template| *template = style);
+            self.set_template_style(style);
         }
     }
 

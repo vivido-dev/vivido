@@ -444,7 +444,9 @@ pub struct Processor {
     update_ready: Option<ReadyInstaller>,
     update_check_in_flight: bool,
     update_check_manual: bool,
+    update_check_window: Option<WindowId>,
     update_download_in_flight: bool,
+    update_download_window: Option<WindowId>,
     /// Earliest time the headless loop may draw again. Unused in windowed mode.
     next_headless_draw: Instant,
 }
@@ -534,7 +536,9 @@ impl Processor {
             update_ready: None,
             update_check_in_flight: false,
             update_check_manual: false,
+            update_check_window: None,
             update_download_in_flight: false,
+            update_download_window: None,
             clipboard,
             windows: Default::default(),
             #[cfg(any(unix, windows))]
@@ -620,6 +624,15 @@ impl Processor {
         event_loop: LoopHandle<'_>,
         options: WindowOptions,
     ) -> Result<u64, Box<dyn Error>> {
+        self.create_window_with_document(event_loop, options, None)
+    }
+
+    fn create_window_with_document(
+        &mut self,
+        event_loop: LoopHandle<'_>,
+        options: WindowOptions,
+        document: Option<Arc<tempfile::TempPath>>,
+    ) -> Result<u64, Box<dyn Error>> {
         #[cfg(any(unix, windows))]
         if let Some(ipc_window_id) = options.ipc_window_id
             && self
@@ -640,15 +653,14 @@ impl Processor {
         let mut config = self.config.clone();
         config = config_overrides.override_config_rc(config);
 
-        let window_context = WindowContext::additional(
+        let mut window_context = WindowContext::additional(
             event_loop,
             self.proxy.clone(),
             config,
             options,
             config_overrides,
         )?;
-        #[cfg(any(unix, windows))]
-        let mut window_context = window_context;
+        window_context.scrollback_document = document;
 
         #[cfg(any(unix, windows))]
         if self
@@ -3623,7 +3635,7 @@ impl Processor {
     /// Create the startup window, if this invocation is meant to have one.
     fn on_init(&mut self, event_loop: LoopHandle<'_>) {
         #[cfg(target_os = "macos")]
-        if !self.cli_options.accessory {
+        if !self.cli_options.accessory && matches!(event_loop, LoopHandle::Winit(_)) {
             macos::menu::install(self.proxy.clone());
         }
 
@@ -3655,11 +3667,16 @@ impl Processor {
     /// Start the configured quiet update check for a graphical embedding host.
     pub fn start_quiet_update_check(&mut self) {
         if self.config.updates.enabled && self.config.updates.startup_check {
-            self.start_update_check(false, Some(UPDATE_STARTUP_DELAY));
+            self.start_update_check(false, None, Some(UPDATE_STARTUP_DELAY));
         }
     }
 
-    fn start_update_check(&mut self, manual: bool, delay: Option<Duration>) {
+    fn start_update_check(
+        &mut self,
+        manual: bool,
+        window: Option<WindowId>,
+        delay: Option<Duration>,
+    ) {
         if !self.config.updates.enabled
             || self.update_check_in_flight
             || self.update_download_in_flight
@@ -3669,6 +3686,7 @@ impl Processor {
 
         self.update_check_in_flight = true;
         self.update_check_manual = manual;
+        self.update_check_window = window;
         if let Some(delay) = delay.filter(|_| !self.update_service.uses_virtual_io()) {
             let service = self.update_service.clone();
             let sink = self.proxy.clone();
@@ -3683,8 +3701,10 @@ impl Processor {
             if let Err(error) = spawn {
                 self.update_check_in_flight = false;
                 self.update_check_manual = false;
+                self.update_check_window = None;
                 if manual {
                     self.show_update_information(
+                        window,
                         "Vivido Update",
                         &format!("Could not start the update check: {error}"),
                     );
@@ -3695,15 +3715,17 @@ impl Processor {
         }
     }
 
-    fn handle_update_event(&mut self, event: UpdateEvent) {
+    fn handle_update_event(&mut self, event: UpdateEvent, source: Option<WindowId>) {
         match event {
-            UpdateEvent::CheckRequested => self.start_update_check(true, None),
+            UpdateEvent::CheckRequested => self.start_update_check(true, source, None),
             UpdateEvent::Available { manifest, version, bytes, notes_url: _, manual } => {
                 self.update_check_in_flight = false;
                 self.update_check_manual = false;
+                let window = self.update_check_window.take().or(source);
                 if manifest.version != version || manifest.asset.bytes != bytes {
                     if manual {
                         self.show_update_information(
+                            window,
                             "Vivido Update",
                             "The update response was internally inconsistent.",
                         );
@@ -3720,9 +3742,10 @@ impl Processor {
                 }
                 self.update_manifest = Some(*manifest);
                 if manual {
-                    self.handle_install_requested();
+                    self.handle_install_requested(window);
                 } else {
                     self.replace_update_message(
+                        None,
                         update_available_message(&version, bytes),
                         MessageType::Info,
                     );
@@ -3730,10 +3753,12 @@ impl Processor {
             },
             UpdateEvent::UpToDate { current } => {
                 let manual = self.update_check_manual;
+                let window = self.update_check_window.take().or(source);
                 self.update_check_in_flight = false;
                 self.update_check_manual = false;
                 if manual {
                     self.show_update_information(
+                        window,
                         "Vivido Update",
                         &format!("Vivido {current} is up to date."),
                     );
@@ -3743,6 +3768,7 @@ impl Processor {
                 self.update_download_in_flight = true;
                 let percent = update_progress_percent(downloaded, total);
                 self.replace_update_message(
+                    self.update_download_window.or(source),
                     format!("Downloading Vivido {version} — {percent}%"),
                     MessageType::Info,
                 );
@@ -3750,32 +3776,43 @@ impl Processor {
             UpdateEvent::Ready { version, path } => {
                 self.update_download_in_flight = false;
                 self.update_ready = Some(ReadyInstaller { version, path });
-                self.offer_ready_installer();
+                let window = self.update_download_window.take().or(source);
+                self.offer_ready_installer(window);
             },
-            UpdateEvent::InstallRequested => self.handle_install_requested(),
-            UpdateEvent::Skip { version } => self.skip_update(version),
+            UpdateEvent::InstallRequested => self.handle_install_requested(source),
+            UpdateEvent::Skip { version } => self.skip_update(version, source),
             UpdateEvent::Failed { message, manual } => {
                 let was_downloading = self.update_download_in_flight;
+                let window = if was_downloading {
+                    self.update_download_window.take()
+                } else {
+                    self.update_check_window.take()
+                }
+                .or(source);
                 self.update_check_in_flight = false;
                 self.update_check_manual = false;
                 self.update_download_in_flight = false;
                 if was_downloading && let Some(manifest) = self.update_manifest.as_ref() {
                     let text = update_available_message(&manifest.version, manifest.asset.bytes);
-                    self.replace_update_message(text, MessageType::Info);
+                    self.replace_update_message(window, text, MessageType::Info);
                 }
                 if manual {
-                    self.show_update_information("Vivido Update Failed", &message);
+                    self.show_update_information(window, "Vivido Update Failed", &message);
                 }
             },
         }
     }
 
-    fn handle_install_requested(&mut self) {
-        if self.update_download_in_flight {
+    fn handle_install_requested(&mut self, window: Option<WindowId>) {
+        if self.update_check_in_flight
+            || self.update_download_in_flight
+            || window.is_some_and(|id| !self.windows.contains_key(&id))
+        {
             return;
         }
         let Some(manifest) = self.update_manifest.clone() else {
             self.show_update_information(
+                window,
                 "Vivido Update",
                 "No available update is ready to download.",
             );
@@ -3784,7 +3821,7 @@ impl Processor {
 
         if self.update_ready.as_ref().is_some_and(|installer| installer.version == manifest.version)
         {
-            self.offer_ready_installer();
+            self.offer_ready_installer(window);
             return;
         }
 
@@ -3792,20 +3829,22 @@ impl Processor {
             DownloadChoice::Download => {
                 self.update_cancel.store(false, Ordering::Relaxed);
                 self.update_download_in_flight = true;
+                self.update_download_window = window;
                 self.update_service.download(
                     self.proxy.clone(),
                     manifest,
                     Arc::clone(&self.update_cancel),
                 );
             },
-            DownloadChoice::Skip => self.skip_update(manifest.version),
+            DownloadChoice::Skip => self.skip_update(manifest.version, window),
             DownloadChoice::Cancel => {},
         }
     }
 
-    fn skip_update(&mut self, version: semver::Version) {
+    fn skip_update(&mut self, version: semver::Version, window: Option<WindowId>) {
         if let Err(error) = update::write_skipped_version(&version) {
             self.show_update_information(
+                window,
                 "Vivido Update",
                 &format!("Could not save the skipped version: {error}"),
             );
@@ -3821,12 +3860,18 @@ impl Processor {
         self.remove_update_message();
     }
 
-    fn offer_ready_installer(&mut self) {
+    fn offer_ready_installer(&mut self, window: Option<WindowId>) {
+        // Keep the verified installer available to a later explicit request if its owner closed
+        // during the download. Another window does not inherit that owner's confirmation.
+        if window.is_some_and(|id| !self.windows.contains_key(&id)) {
+            return;
+        }
         let Some(installer) = self.update_ready.as_ref() else { return };
         let version = installer.version.clone();
         let path = installer.path.clone();
         if !update::confirm_install(&version) {
             self.replace_update_message(
+                window,
                 format!("Vivido {version} is downloaded and ready to install."),
                 MessageType::Info,
             );
@@ -3839,10 +3884,12 @@ impl Processor {
             },
             Err(error) => {
                 self.replace_update_message(
+                    window,
                     format!("Vivido {version} is downloaded and ready to install."),
                     MessageType::Info,
                 );
                 self.show_update_information(
+                    window,
                     "Vivido Update Failed",
                     &format!("Could not open the installer: {error}"),
                 );
@@ -3850,8 +3897,11 @@ impl Processor {
         }
     }
 
-    fn replace_update_message(&mut self, text: String, ty: MessageType) {
-        for window in self.windows.values_mut() {
+    fn replace_update_message(&mut self, target: Option<WindowId>, text: String, ty: MessageType) {
+        for (id, window) in &mut self.windows {
+            if target.is_some_and(|target| target != *id) {
+                continue;
+            }
             window.message_buffer.remove_target(UPDATE_MESSAGE_TARGET);
             window.message_buffer.remove_target(UPDATE_INFORMATION_MESSAGE_TARGET);
             let mut message = Message::new(text.clone(), ty);
@@ -3873,12 +3923,18 @@ impl Processor {
         }
     }
 
-    fn show_update_information(&mut self, title: &str, message: &str) {
+    fn show_update_information(&mut self, target: Option<WindowId>, title: &str, message: &str) {
+        if target.is_some_and(|id| !self.windows.contains_key(&id)) {
+            return;
+        }
         #[cfg(any(windows, target_os = "macos"))]
         update::information(title, message);
 
         #[cfg(not(any(windows, target_os = "macos")))]
-        for window in self.windows.values_mut() {
+        for (id, window) in &mut self.windows {
+            if target.is_some_and(|target| target != *id) {
+                continue;
+            }
             window.message_buffer.remove_target(UPDATE_MESSAGE_TARGET);
             window.message_buffer.remove_target(UPDATE_INFORMATION_MESSAGE_TARGET);
             let mut notice = Message::new(format!("{title}: {message}"), MessageType::Info);
@@ -4657,6 +4713,38 @@ impl Processor {
                 }
                 self.shell_actions.push_back(ShellActionRequest { source: *source, action });
             },
+            (EventType::ExportScrollback, Some(id)) => {
+                if let Some(window) = self.windows.get_mut(id)
+                    && let Err(error) = window.start_scrollback_export(self.proxy.clone())
+                {
+                    let msg = Message::new(
+                        format!("Could not export scrollback: {error}"),
+                        MessageType::Error,
+                    );
+                    let _ = self.proxy.send_event(Event::new(EventType::Message(msg), *id));
+                }
+            },
+            (EventType::ScrollbackReady(result), Some(id)) => {
+                let Some(source) = self.windows.get_mut(id) else { return };
+                source.scrollback_export_pending = false;
+                let directory = source.current_directory();
+                let result = result.and_then(|document| {
+                    let mut options = WindowOptions::default();
+                    options.terminal_options.working_directory = directory;
+                    let editor =
+                        crate::scrollback_export::editor(&document).map_err(|e| e.to_string())?;
+                    options.terminal_options.set_command(&editor);
+                    self.create_window_with_document(event_loop, options, Some(document))
+                        .map_err(|e| e.to_string())
+                });
+                if let Err(error) = result {
+                    let msg = Message::new(
+                        format!("Could not open scrollback: {error}"),
+                        MessageType::Error,
+                    );
+                    let _ = self.proxy.send_event(Event::new(EventType::Message(msg), *id));
+                }
+            },
             // Create a new terminal window.
             (EventType::CreateWindow(options), _) => {
                 if self.windows.is_empty() {
@@ -4694,7 +4782,7 @@ impl Processor {
                     );
                 }
             },
-            (EventType::Update(event), _) => self.handle_update_event(event),
+            (EventType::Update(event), source) => self.handle_update_event(event, source.copied()),
             // Shutdown all windows.
             #[cfg(any(unix, windows))]
             (EventType::Shutdown, _) => {
@@ -5517,6 +5605,10 @@ pub enum EventType {
     Message(Message),
     /// Change the visible scrollback offset.
     Scroll(Scroll),
+    /// Prepare a private scrollback document for this window.
+    ExportScrollback,
+    /// The private document is ready or its creation failed.
+    ScrollbackReady(Result<Arc<tempfile::TempPath>, String>),
     /// Create a terminal window with the supplied options.
     CreateWindow(WindowOptions),
     #[cfg(target_os = "macos")]
@@ -5984,6 +6076,12 @@ impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionCon
         self.shell_action(crate::shell::ShellAction::CreateTab(Box::new(options)));
     }
 
+    fn export_scrollback(&self) {
+        let _ = self
+            .event_proxy
+            .send_event(Event::new(EventType::ExportScrollback, self.display.window.id()));
+    }
+
     #[cfg(not(windows))]
     fn create_new_window(&mut self, #[cfg(target_os = "macos")] tabbing_id: Option<String>) {
         let mut options = WindowOptions::default();
@@ -6062,15 +6160,17 @@ impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionCon
     }
 
     fn check_for_updates(&self) {
-        let _ = self
-            .event_proxy
-            .send_event(Event::new(EventType::Update(UpdateEvent::CheckRequested), None));
+        let _ = self.event_proxy.send_event(Event::new(
+            EventType::Update(UpdateEvent::CheckRequested),
+            self.display.window.id(),
+        ));
     }
 
     fn install_update(&self) {
-        let _ = self
-            .event_proxy
-            .send_event(Event::new(EventType::Update(UpdateEvent::InstallRequested), None));
+        let _ = self.event_proxy.send_event(Event::new(
+            EventType::Update(UpdateEvent::InstallRequested),
+            self.display.window.id(),
+        ));
     }
 
     #[inline]
@@ -6679,6 +6779,8 @@ pub struct Mouse {
     pub accumulated_scroll: AccumulatedScroll,
     /// Side of the grid cell under the pointer.
     pub cell_side: Side,
+    /// The mouse-reporting application yielded this left-button gesture to a hint.
+    pub(crate) pressed_hint: Option<HintMatch>,
     /// Suppress hint activation during an active selection gesture.
     pub block_hint_launcher: bool,
     /// Whether pointer movement requires hint highlighting to be recomputed.
@@ -6703,6 +6805,7 @@ impl Default for Mouse {
             click_state: ClickState::None,
             cell_side: Side::Left,
             hint_highlight_dirty: Default::default(),
+            pressed_hint: None,
             block_hint_launcher: Default::default(),
             inside_text_area: Default::default(),
             accumulated_scroll: Default::default(),
@@ -6958,6 +7061,8 @@ impl input::Processor<EventProxy, ActionContext<'_, Notifier, EventProxy>> {
                 | EventType::ProgressTimeout
                 | EventType::RequestClose
                 | EventType::ConfigReload(_)
+                | EventType::ExportScrollback
+                | EventType::ScrollbackReady(_)
                 | EventType::CreateWindow(_)
                 | EventType::NotificationActivated
                 | EventType::Frame
@@ -7723,7 +7828,7 @@ mod update_event_tests {
 
             let notice = update_available_message(&Version::new(1, 2, 3), 1024 * 1024);
             for text in [notice.clone(), notice.repeat(4)] {
-                processor.replace_update_message(text, MessageType::Info);
+                processor.replace_update_message(None, text, MessageType::Info);
                 processor.on_about_to_wait(handle);
 
                 let window = processor.windows.values().next().unwrap();

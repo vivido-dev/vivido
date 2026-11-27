@@ -339,6 +339,7 @@ post_processing = true
 persist = false
 # Regex is optional when hyperlinks = true; set one to match plain text too.
 # regex = "..."
+# In mouse-reporting applications, None uses Command on macOS or Ctrl+Shift elsewhere.
 mouse = { enabled = true, mods = "None" }
 binding = { key = "O", mods = "Control|Shift" }
 # One of `action` (Copy | Paste | Select) or `command`:
@@ -371,6 +372,12 @@ command = "xdg-open"          # Linux
 # key = "N"
 # mods = "Control|Shift"
 # action = "SpawnNewInstance"
+
+# Open the full scrollback in $VISUAL or $EDITOR in a separate window.
+# [[keyboard.bindings]]
+# key = "E"
+# mods = "Control|Shift"
+# action = "ExportScrollback"
 
 # Neutralize a default binding:
 # [[keyboard.bindings]]

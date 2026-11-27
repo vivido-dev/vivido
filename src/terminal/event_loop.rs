@@ -889,6 +889,7 @@ impl State {
         if deadline.is_none_or(|deadline| deadline > Instant::now()) {
             return false;
         }
+        terminal.invalidate_accessibility_content();
         self.parser.stop_sync(terminal);
         true
     }

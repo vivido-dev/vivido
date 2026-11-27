@@ -1461,3 +1461,109 @@ fn session_names_that_escape_the_runtime_directory_are_refused() {
 
     let _ = fs::remove_dir_all(&runtime);
 }
+
+/// The editor owns its own PTY and private copy, including rows above the viewport.
+#[cfg(unix)]
+#[test]
+#[ignore = "spawns processes and needs a wgpu adapter"]
+fn export_scrollback_opens_a_private_document_until_the_editor_exits() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let editor = dir.path().join("editor");
+    fs::write(
+        &editor,
+        r#"#!/bin/sh
+test -t 0 && test "$1" = -w || exit 1
+printf '%s' "$2" > "$RESULT_PATH"
+printf 'EDITOR_READY\n'
+read -r finish
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&editor, fs::Permissions::from_mode(0o700)).unwrap();
+    let visual = format!("{} -w", editor.display());
+    let result = dir.path().join("result");
+    let session = Session::start_with_env("export-scrollback", &[
+        "/bin/sh".into(), "-c".into(),
+        "echo FIRST_ROW; i=0; while [ $i -lt 45 ]; do echo filler; i=$((i+1)); done; echo LAST_ROW; read -r finish".into()
+    ], &[("VISUAL", &visual), ("RESULT_PATH", result.to_str().unwrap())]);
+    session.msg(&["wait", "text", "LAST_ROW", "--window-id", "1"]);
+    assert!(!session.msg(&["get-text", "--window-id", "1"]).contains("FIRST_ROW"));
+    session.msg(&[
+        "config",
+        r#"keyboard.bindings=[{key="E",mods="Control|Shift",action="ExportScrollback"}]"#,
+    ]);
+    session.msg(&["key", "E", "--mods", "Ctrl,Shift", "--route", "ui", "--window-id", "1"]);
+    let deadline = Instant::now() + READY_TIMEOUT;
+    while !result.exists() {
+        assert!(Instant::now() < deadline, "editor did not open");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    session.msg(&["wait", "text", "EDITOR_READY", "--window-id", "2"]);
+    let path = PathBuf::from(fs::read_to_string(result).unwrap());
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.starts_with("FIRST_ROW\n"), "missing scrolled-out row");
+    assert!(text.contains("LAST_ROW"));
+    assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    session.msg(&["key", "Enter", "--window-id", "2"]);
+    while path.exists() {
+        assert!(Instant::now() < deadline, "document survived the editor window");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(session.msg(&["get-text", "--window-id", "1"]).contains("LAST_ROW"));
+}
+
+/// A reporting TUI receives ordinary buttons and a deliberate link action exactly once.
+#[cfg(unix)]
+#[test]
+#[ignore = "spawns processes and needs a wgpu adapter"]
+fn reporting_application_can_yield_one_link_click() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let capture = dir.path().join("input");
+    let script = r#"stty raw -echo
+printf '\033[2J\033[H\033]8;;fixture:target\007LINK\033]8;;\007\033[?1000h\033[?1006h'
+exec cat > "$CAPTURE""#;
+    let session = Session::start_with_env(
+        "hint-click",
+        &["/bin/sh".into(), "-c".into(), script.into()],
+        &[("CAPTURE", capture.to_str().unwrap())],
+    );
+    session.msg(&["wait", "text", "LINK"]);
+    session.msg(&[
+        "config",
+        r#"hints.enabled=[{hyperlinks=true, action="Paste", mouse={enabled=true}}]"#,
+    ]);
+    let click = |button: &str, mods: Option<&str>, col: &str| {
+        let mut args = vec![
+            "mouse",
+            "click",
+            "--route",
+            "ui",
+            "--cell-row",
+            "0",
+            "--cell-column",
+            col,
+            "--button",
+            button,
+        ];
+        if let Some(mods) = mods {
+            args.extend(["--mods", mods]);
+        }
+        session.msg(&args);
+    };
+    let deliberate = if cfg!(target_os = "macos") { "Super" } else { "Ctrl,Shift" };
+    click("left", None, "1");
+    click("left", Some(deliberate), "1");
+    click("right", None, "1");
+    session.msg(&["typing", "END"]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let bytes = fs::read(&capture).unwrap();
+        if bytes.ends_with(b"END") {
+            assert_eq!(bytes, b"\x1b[<0;2;1M\x1b[<0;2;1mfixture:target\x1b[<2;2;1M\x1b[<2;2;1mEND");
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}

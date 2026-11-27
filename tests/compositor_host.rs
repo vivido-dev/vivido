@@ -199,3 +199,124 @@ fn hosted_keys_preserve_owner_and_terminal_encoding() {
     // Retain the sink through cleanup so the host loop cannot disconnect prematurely.
     drop(second.sink.clone());
 }
+
+#[derive(Debug)]
+struct FixtureClipboard;
+
+impl vivido::HostClipboard for FixtureClipboard {
+    fn has_selection(&self) -> bool {
+        false
+    }
+    fn load(&mut self, _: vivido::terminal::term::ClipboardType) -> std::io::Result<String> {
+        Ok("fixture-paste".into())
+    }
+    fn store(
+        &mut self,
+        _: vivido::terminal::term::ClipboardType,
+        _: String,
+    ) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn mouse_button(
+    host: &mut Host,
+    button: winit::event::MouseButton,
+    state: winit::event::ElementState,
+) {
+    host.processor.handle_embedded_window_event(
+        host.window,
+        WindowEvent::MouseInput { device_id: DeviceId::dummy(), state, button },
+    );
+}
+
+fn place_pointer(host: &mut Host, x: f64) {
+    host.processor.handle_embedded_window_event(
+        host.window,
+        WindowEvent::CursorMoved {
+            device_id: DeviceId::dummy(),
+            position: PhysicalPosition::new(x, 10.),
+        },
+    );
+}
+
+fn right_click(host: &mut Host) {
+    use winit::event::{ElementState, MouseButton};
+    mouse_button(host, MouseButton::Right, ElementState::Pressed);
+    mouse_button(host, MouseButton::Right, ElementState::Released);
+    host.processor.host_key_input(host.window, "Enter", &[], false).unwrap();
+}
+
+#[test]
+#[ignore = "requires a native GPU and PTY"]
+fn right_click_pastes_with_an_active_terminal_selection() {
+    use winit::event::{ElementState, MouseButton};
+    let mut host = Host::with_command(
+        "printf 'select this line\n'; read -r value; printf 'got:%s\n' \"$value\"".into(),
+        Some(Box::new(FixtureClipboard)),
+    );
+    host.wait_text("select this line");
+    place_pointer(&mut host, 8.);
+    mouse_button(&mut host, MouseButton::Left, ElementState::Pressed);
+    place_pointer(&mut host, 55.);
+    mouse_button(&mut host, MouseButton::Left, ElementState::Released);
+    host.processor.pump_headless_with_max_wait(&host.events, &host.headless, Duration::ZERO);
+    let selection = host
+        .processor
+        .window(host.window)
+        .unwrap()
+        .host_accessible_text()
+        .unwrap()
+        .selection()
+        .unwrap();
+    assert_ne!(selection.anchor, selection.focus);
+    right_click(&mut host);
+    host.wait_text("got:fixture-paste");
+}
+
+#[test]
+#[ignore = "requires a native GPU, PTYs and VVMUX_TEST_BINARY"]
+fn shift_right_click_pastes_into_an_attached_mux_pane() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let mux = std::env::var_os("VVMUX_TEST_BINARY")
+        .expect("set VVMUX_TEST_BINARY to the vvmux executable");
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let root = dir.path();
+    symlink(mux, root.join("mux")).unwrap();
+    let shell = root.join("pane");
+    std::fs::write(
+        &shell,
+        r#"#!/bin/sh
+printf 'MUX_READY\n'
+read -r value
+printf 'got:%s\n' "$value"
+read -r finish
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(
+        root.join("mux.toml"),
+        format!("[general]\nshell = '{}'\ntab_view = 'hidden'\n", shell.display()),
+    )
+    .unwrap();
+    let command = format!(
+        "cd '{}' && export XDG_RUNTIME_DIR=\"$PWD\" XDG_CONFIG_HOME=\"$PWD\" && exec ./mux --config mux.toml new -s paste",
+        root.display()
+    );
+    let mut host = Host::with_command(command, Some(Box::new(FixtureClipboard)));
+    host.wait_text("MUX_READY");
+    place_pointer(&mut host, 30.);
+    host.processor.handle_embedded_window_event(
+        host.window,
+        WindowEvent::ModifiersChanged(winit::keyboard::ModifiersState::SHIFT.into()),
+    );
+    right_click(&mut host);
+    host.wait_text("got:fixture-paste");
+    host.processor.host_key_input(host.window, "Enter", &[], false).unwrap();
+    let _ = std::process::Command::new(root.join("mux"))
+        .env("XDG_RUNTIME_DIR", root)
+        .env("XDG_CONFIG_HOME", root)
+        .args(["kill-session", "-t", "paste"])
+        .output();
+}

@@ -154,6 +154,9 @@ pub enum Action {
     /// Clear scrollback and the viewport, keeping the current input line at the top.
     ClearHistory,
 
+    /// Open the full scrollback in an editor window.
+    ExportScrollback,
+
     /// Hide the Vivido window.
     Hide,
 
@@ -339,26 +342,9 @@ macro_rules! trigger {
 }
 
 pub fn default_mouse_bindings() -> Vec<MouseBinding> {
-    // Extended only by the Windows-specific bindings below.
-    #[cfg_attr(
-        not(target_os = "windows"),
-        allow(unused_mut, reason = "Windows adds platform-specific default bindings")
-    )]
-    let mut bindings = bindings!(
-        MouseBinding;
-        MouseButton::Middle; Action::PasteSelection;
-    );
-
-    #[cfg(target_os = "windows")]
-    bindings.extend(windows_mouse_bindings());
-
-    bindings
-}
-
-#[cfg(any(target_os = "windows", test))]
-fn windows_mouse_bindings() -> Vec<MouseBinding> {
     bindings!(
         MouseBinding;
+        MouseButton::Middle; Action::PasteSelection;
         MouseButton::Right; Action::Paste;
     )
 }
@@ -1138,6 +1124,7 @@ impl_config_deserialize_enum!(Action {
     ScrollToTop,
     ScrollToBottom,
     ClearHistory,
+    ExportScrollback,
     Hide,
     HideOtherApplications,
     Minimize,
@@ -1443,7 +1430,7 @@ mod tests {
                 && binding.action == Action::Paste
         }));
 
-        let mouse = windows_mouse_bindings();
+        let mouse = default_mouse_bindings();
         assert!(mouse.iter().any(|binding| {
             binding.trigger == MouseEvent::Button(MouseButton::Right)
                 && binding.mods.is_empty()

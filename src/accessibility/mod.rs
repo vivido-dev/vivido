@@ -678,6 +678,57 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "release profiling of retained history and accessibility geometry"]
+    fn benchmark_history_snapshots() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        use crate::terminal::term::{Config, cell::Cell};
+        use crate::terminal::vvte::ansi::Processor;
+
+        for history in [0, 10_000, 100_000] {
+            let config = Config { scrolling_history: history, ..Default::default() };
+            let mut term = Term::new(config, &TermSize::new(120, 40), VoidListener);
+            let mut parser = Processor::new();
+            let line = "0123456789 abcdefghij 界e\u{301}\r\n";
+            for _ in 0..history + 40 {
+                term.advance(&mut parser, line.as_bytes());
+            }
+            assert_eq!(term.grid().history_size(), history);
+            for sample in 0..7 {
+                for full in if sample % 2 == 0 { [false, true] } else { [true, false] } {
+                    let top = if full { term.grid().topmost_line() } else { Line(0) };
+                    let start = Instant::now();
+                    let document = AccessibilitySnapshot::capture(
+                        &term,
+                        size(120, 40),
+                        "profile",
+                        top,
+                        term.grid().bottommost_line(),
+                    );
+                    let micros = start.elapsed().as_micros();
+                    let buffers = document.text.capacity()
+                        + document.lines.capacity() * size_of::<AccessibleLine>()
+                        + document
+                            .lines
+                            .iter()
+                            .map(|line| {
+                                line.characters.capacity() * size_of::<AccessibleCharacter>()
+                                    + line.column_offsets.capacity() * size_of::<usize>()
+                            })
+                            .sum::<usize>();
+                    assert!(document.text.contains("界e\u{301}"));
+                    println!(
+                        "history={history},full={full},sample={sample},us={micros},grid_cell_bytes={},document_buffer_bytes={buffers}",
+                        term.grid().stored_cells() * size_of::<Cell>(),
+                    );
+                    black_box(document);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn joins_soft_wraps_and_redacts_hidden_text() {
         let mut term = term(4, 2);
         term.grid_mut()[Point::new(Line(0), Column(0))].set_c('a');

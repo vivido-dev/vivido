@@ -302,7 +302,10 @@ color = "#ff8700"
 
 ## `bell`
 
-Visual (and optional command) bell.
+When an unfocused native window receives a bell with urgency hints enabled, Vivido requests
+critical attention from the operating system. A focused window still runs its configured visual
+and command bell. On macOS, the Dock also offers **New OS Window**, which opens a separate terminal
+in the home directory. OSC 9;4 progress updates the Dock tile independently of the bell.
 
 | Field | Type | Default | Description |
 |---|---|---|---|
@@ -486,8 +489,9 @@ mouse = "Middle"
 action = "PasteSelection"
 ```
 
-On Windows, right-click pastes the clipboard by default when the application is not consuming mouse
-events.
+Right-click pastes the clipboard when the terminal owns the mouse. With a mouse-reporting
+application, Shift+right-click pastes through Vivido. This also works in an attached vvmux
+pane, where an ordinary right-click belongs to the mux pane menu or its mouse-reporting program.
 
 ## `hints`
 
@@ -514,7 +518,10 @@ Each hint object:
 
 Provide exactly one of `action` or `command`. The default configuration is a single URL-opening hint
 bound to `Control+Shift+O` (and mouse), opening with `xdg-open` (Linux), `open` (macOS), or the
-shell on Windows.
+shell on Windows. Plain-click opens a matching link in a normal terminal. Inside a mouse-reporting
+application, hold Command on macOS or Ctrl+Shift on Linux and Windows while clicking the link.
+A nonempty `mouse.mods` selects the chord explicitly. Ctrl alone remains reserved for block
+selection when the terminal owns the mouse. Dragging cancels link activation.
 
 ```toml
 [hints]
@@ -526,7 +533,7 @@ hyperlinks = false
 post_processing = true
 action = "Copy"
 binding = { key = "R", mods = "Control|Shift" }
-mouse = { enabled = true, mods = "Control" }
+mouse = { enabled = true, mods = "Alt" }
 ```
 
 ## `keyboard`
@@ -565,10 +572,23 @@ Search: `SearchForward`, `SearchBackward`. Inside search mode: `SearchFocusNext`
 
 Misc: `ToggleCommandPalette` (bound to `Ctrl+Shift+P`, `Command+Shift+P` on macOS; see
 [the command palette](features.md#command-palette)), `TerminalRecovery`, `ClearHistory`,
-`ClearLogNotice`, `ToggleMicrophone`, `NextMicrophone`, `ReceiveChar`, `None`.
+`ExportScrollback`, `ClearLogNotice`, `ToggleMicrophone`, `NextMicrophone`, `ReceiveChar`, `None`.
 
 `ClearHistory` (`Super+K`, or `Command+K` / Edit ▸ Clear on macOS) clears scrollback and the
 active viewport locally, keeping the current input line at the top. It sends no input to the shell.
+
+Bind `ExportScrollback` to open the visible text and retained history in a separate terminal
+window. Vivido uses `$VISUAL`, then `$EDITOR`, then `vi` on Unix or `notepad` on Windows.
+Whitespace separates the editor executable and arguments (for example, `code -w`).
+The command receives the private temporary filename as its final argument. Closing the
+editor window removes the file. The action has no default binding.
+
+```toml
+[[keyboard.bindings]]
+key = "E"
+mods = "Control|Shift"
+action = "ExportScrollback"
+```
 
 > There is no vi mode, so vi-motion, vi-cursor, and vi-selection actions do not exist in Vivido.
 

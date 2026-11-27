@@ -38,6 +38,10 @@ path = "tests/fixtures/native_overlay_lease_producer.rs"
 required-features = ["test-util"]
 
 [[test]]
+name = "macos_dock"
+harness = false
+
+[[test]]
 name = "macos_tabs"
 harness = false
 

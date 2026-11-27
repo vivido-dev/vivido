@@ -772,6 +772,9 @@ impl Window {
         let attention = if is_urgent { Some(UserAttentionType::Critical) } else { None };
 
         window.request_user_attention(attention);
+        if is_urgent {
+            log::debug!(target: "vivido::attention", "Requested critical native attention");
+        }
     }
 
     /// Return the identifier assigned to this object.

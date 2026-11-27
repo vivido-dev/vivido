@@ -184,6 +184,10 @@ impl Lane {
         Self::start(
             move |attempt| {
                 let mut command = Command::new(&vvagent);
+                // The PTY can hang up vvssh's foreground process group on tab close. Let the
+                // bridge see its stdin leash reach EOF so it can release both peers' leases.
+                #[cfg(unix)]
+                std::os::unix::process::CommandExt::process_group(&mut command, 0);
                 command
                     .args(&arguments)
                     .stdin(Stdio::piped())

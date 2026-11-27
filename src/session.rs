@@ -11,7 +11,7 @@ use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -307,7 +307,8 @@ impl SessionPaths {
             },
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 #[cfg(unix)]
-                if self.socket.exists() {
+                if self.socket.try_exists()? {
+                    crate::polling::ipc::require_socket_owner(&self.socket)?;
                     match UnixStream::connect(&self.socket) {
                         Ok(_) => {
                             return Err(io::Error::new(
@@ -382,7 +383,9 @@ impl SessionPaths {
         // the same session paths, and teardown for the old instance must never remove its files.
         if self.read_registry().is_ok_and(|current| same_instance(&current, expected)) {
             #[cfg(unix)]
-            match fs::remove_file(&self.socket) {
+            match crate::polling::ipc::require_socket_owner(&self.socket)
+                .and_then(|()| fs::remove_file(&self.socket))
+            {
                 Ok(()) => {},
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {},
                 Err(error) => return Err(error),
@@ -847,15 +850,21 @@ impl Drop for WindowsProcessHandle {
 }
 
 #[cfg(unix)]
-fn runtime_root() -> io::Result<PathBuf> {
+pub(crate) fn unix_runtime_path(parent: Option<&Path>) -> PathBuf {
+    match parent {
+        Some(parent) => parent.join("vivido"),
+        None => PathBuf::from(format!("/tmp/vivido-{}", effective_uid())),
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn runtime_root() -> io::Result<PathBuf> {
     let uid = effective_uid();
-    let root = if let Some(path) = std::env::var_os("XDG_RUNTIME_DIR") {
-        let path = PathBuf::from(path);
-        validate_runtime_parent(&path, uid)?;
-        path.join("vivido")
-    } else {
-        PathBuf::from(format!("/tmp/vivido-{uid}"))
-    };
+    let parent = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    if let Some(parent) = &parent {
+        validate_runtime_parent(parent, uid)?;
+    }
+    let root = unix_runtime_path(parent.as_deref());
     ensure_private_directory(&root, uid)?;
     Ok(root)
 }
@@ -879,7 +888,11 @@ fn runtime_root() -> io::Result<PathBuf> {
 #[cfg(unix)]
 fn validate_runtime_parent(path: &Path, uid: u32) -> io::Result<()> {
     let metadata = fs::symlink_metadata(path)?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() || metadata.uid() != uid {
+    if !path.is_absolute()
+        || !metadata.is_dir()
+        || metadata.uid() != uid
+        || metadata.mode() & 0o022 != 0
+    {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "XDG_RUNTIME_DIR must be an owner-controlled directory",
@@ -890,35 +903,18 @@ fn validate_runtime_parent(path: &Path, uid: u32) -> io::Result<()> {
 
 #[cfg(unix)]
 fn ensure_private_directory(path: &Path, uid: u32) -> io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink()
-                || !metadata.is_dir()
-                || metadata.uid() != uid
-                || metadata.mode() & 0o077 != 0
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("unsafe vivido runtime directory {}", path.display()),
-                ));
-            }
-        },
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir_all(path)?;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-            let metadata = fs::symlink_metadata(path)?;
-            if metadata.file_type().is_symlink()
-                || !metadata.is_dir()
-                || metadata.uid() != uid
-                || metadata.mode() & 0o077 != 0
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "runtime directory ownership changed during creation",
-                ));
-            }
-        },
+    // Set the mode at creation. Never chmod an entry another process created first.
+    match fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => {},
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {},
         Err(error) => return Err(error),
+    }
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("unsafe vivido runtime directory {}", path.display()),
+        ));
     }
     Ok(())
 }
@@ -1013,6 +1009,30 @@ mod tests {
         assert!(validate_session_name(&"x".repeat(MAX_SESSION_NAME + 1)).is_err());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn runtime_directory_creation_and_refusal_preserve_existing_entries() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("vivido");
+        ensure_private_directory(&root, effective_uid()).unwrap();
+        assert_eq!(fs::symlink_metadata(&root).unwrap().mode() & 0o777, 0o700);
+        ensure_private_directory(&root, effective_uid()).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            ensure_private_directory(&root, effective_uid()).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(fs::symlink_metadata(&root).unwrap().mode() & 0o777, 0o755);
+        let link = parent.path().join("alias");
+        symlink(&root, &link).unwrap();
+        assert_eq!(
+            ensure_private_directory(&link, effective_uid()).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
     #[test]
     fn distinct_names_get_distinct_endpoints() {
         let root = std::env::temp_dir().join(format!("vivido-session-test-{}", std::process::id()));
@@ -1069,13 +1089,16 @@ mod tests {
     /// This is the recycled-PID case: same PID, different daemon.
     #[test]
     fn teardown_refuses_to_remove_a_different_instance() {
-        let root = std::env::temp_dir().join(format!("vivido-session-inst-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+        #[cfg(unix)]
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        #[cfg(windows)]
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("r");
         let paths = SessionPaths::for_session_in_root("scoped", &root).unwrap();
 
         let live = paths.write_registry("scoped", &[1; 32], (80, 24), true).unwrap();
         #[cfg(unix)]
-        fs::write(&paths.socket, b"").unwrap();
+        let _listener = std::os::unix::net::UnixListener::bind(&paths.socket).unwrap();
 
         // Same PID and name, but a different instance nonce: a replacement daemon.
         let mut stale = sample("scoped", &paths);

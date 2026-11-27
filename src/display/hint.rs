@@ -389,6 +389,22 @@ fn regex_match_at<T>(
     }
 }
 
+fn hint_modifiers(required: ModifiersState, pressed: ModifiersState, mouse_mode: bool) -> bool {
+    if pressed == ModifiersState::CONTROL {
+        return false;
+    }
+    let required = if mouse_mode && required.is_empty() {
+        if cfg!(target_os = "macos") {
+            ModifiersState::SUPER
+        } else {
+            ModifiersState::CONTROL | ModifiersState::SHIFT
+        }
+    } else {
+        required
+    };
+    pressed.contains(required)
+}
+
 /// Check if there is a hint highlighted at the specified point.
 pub fn highlighted_at<T>(
     term: &Term<T>,
@@ -401,9 +417,7 @@ pub fn highlighted_at<T>(
     config.hints.enabled.iter().find_map(|hint| {
         // Check if all required modifiers are pressed.
         let highlight = hint.mouse.is_some_and(|mouse| {
-            mouse.enabled
-                && mouse_mods.contains(mouse.mods.0)
-                && (!mouse_mode || mouse_mods.contains(ModifiersState::SHIFT))
+            mouse.enabled && hint_modifiers(mouse.mods.0, mouse_mods, mouse_mode)
         });
         if !highlight {
             return None;
@@ -660,6 +674,32 @@ mod tests {
         .count();
 
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn reporting_application_highlights_only_a_deliberate_link() {
+        use crate::terminal::vvte::ansi::NamedPrivateMode;
+        let mut term = mock_term("abc");
+        term.goto(0, 0);
+        term.set_hyperlink(Some(
+            Hyperlink::new(Some("fixture-id"), String::from("fixture:url")).into(),
+        ));
+        term.input('a');
+        let config = UiConfig::default();
+        let point = Point::new(Line(0), Column(0));
+        assert!(highlighted_at(&term, &config, point, ModifiersState::empty()).is_some());
+        assert!(highlighted_at(&term, &config, point, ModifiersState::CONTROL).is_none());
+        term.set_private_mode(NamedPrivateMode::ReportMouseClicks.into());
+        let deliberate = if cfg!(target_os = "macos") {
+            ModifiersState::SUPER
+        } else {
+            ModifiersState::CONTROL | ModifiersState::SHIFT
+        };
+        assert!(highlighted_at(&term, &config, point, ModifiersState::empty()).is_none());
+        assert!(highlighted_at(&term, &config, point, deliberate).is_some());
+        assert!(
+            highlighted_at(&term, &config, Point::new(Line(0), Column(1)), deliberate).is_none()
+        );
     }
 
     #[test]

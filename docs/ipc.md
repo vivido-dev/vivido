@@ -87,6 +87,10 @@ not already exist; a generated `vivido-test-<pid>` name is used when `--session`
 
 ## Endpoint discovery and targeting
 
+On macOS and Linux, the default socket and session registry share the private directory
+`$XDG_RUNTIME_DIR/vivido`, or `/tmp/vivido-UID` when that variable is unset. Vivido creates this
+directory with mode `0700` and refuses an existing symlink or a directory accessible to another user.
+
 The endpoint is an owner-only Unix socket with mode `0600` on Unix, and a named pipe with an
 owner-and-SYSTEM-only DACL on Windows. Both ends verify the peer's process owner in addition to the
 endpoint's mode or ACL, and the Windows pipe rejects remote clients. `--socket PATH` therefore takes

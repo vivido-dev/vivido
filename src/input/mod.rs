@@ -258,6 +258,7 @@ pub trait ActionContext<T: EventListener> {
     fn display(&mut self) -> &mut Display;
     fn terminal(&self) -> &Term<T>;
     fn terminal_mut(&mut self) -> &mut Term<T>;
+    fn export_scrollback(&self) {}
     fn spawn_new_instance(&mut self) {}
     #[cfg(any(target_os = "linux", windows))]
     fn shell_action(&mut self, _action: crate::shell::ShellAction) {}
@@ -431,6 +432,7 @@ impl<T: EventListener> Execute<T> for Action {
             Action::ScrollLineDown => ctx.scroll(Scroll::Delta(-1)),
             Action::ScrollToTop => ctx.scroll(Scroll::Top),
             Action::ScrollToBottom => ctx.scroll(Scroll::Bottom),
+            Action::ExportScrollback => ctx.export_scrollback(),
             Action::ClearHistory => ctx.terminal_mut().clear_buffer(),
             Action::ClearLogNotice => ctx.pop_message(),
             #[cfg(any(target_os = "linux", windows))]
@@ -659,6 +661,10 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
         // Don't launch URLs if mouse has moved.
         self.ctx.mouse_mut().block_hint_launcher = true;
 
+        if self.ctx.mouse().pressed_hint.is_some() {
+            return;
+        }
+
         if (lmb_pressed || rmb_pressed)
             && (self.modifiers_state().shift_key() || !self.ctx.mouse_mode())
         {
@@ -776,6 +782,16 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
         self.ctx.write_to_pty(sgr_mouse_sequence(point, pixel, button, state));
     }
 
+    fn pointer_hint(&mut self) -> Option<HintMatch> {
+        let mods = self.modifiers_state();
+        if !self.ctx.mouse().inside_text_area || !self.ctx.selection_is_empty() {
+            return None;
+        }
+        let term = self.ctx.terminal();
+        let point = self.ctx.mouse().point(&self.ctx.size_info(), term.grid().display_offset());
+        crate::display::hint::highlighted_at(term, self.ctx.config(), point, mods)
+    }
+
     fn on_mouse_press(&mut self, button: MouseButton) {
         // Handle mouse mode.
         if report_mouse_to_application(self.ctx.mouse_mode(), self.modifiers_state().shift_key()) {
@@ -859,11 +875,11 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
         }
 
         // Trigger hints highlighted by the mouse.
-        let hint = self.ctx.display().highlighted_hint.take();
-        if let Some(hint) = hint.as_ref().filter(|_| button == MouseButton::Left) {
-            self.ctx.trigger_hint(hint);
+        if button == MouseButton::Left
+            && let Some(hint) = self.pointer_hint()
+        {
+            self.ctx.trigger_hint(&hint);
         }
-        self.ctx.display().highlighted_hint = hint;
 
         let timer_id = TimerId::new(Topic::SelectionScrolling, self.ctx.window().id());
         self.ctx.scheduler_mut().unschedule(timer_id);
@@ -1256,6 +1272,30 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
 
             self.ctx.window().set_mouse_cursor(new_icon);
         } else {
+            // Claim both halves of a deliberate hint click. Looking it up here also covers
+            // press and release delivered before the next hover redraw.
+            if button == MouseButton::Left {
+                match state {
+                    ElementState::Pressed => {
+                        self.ctx.mouse_mut().pressed_hint = None;
+                        if self.ctx.mouse_mode()
+                            && let Some(hint) = self.pointer_hint()
+                        {
+                            self.ctx.mouse_mut().pressed_hint = Some(hint);
+                            self.ctx.mouse_mut().block_hint_launcher = false;
+                            return;
+                        }
+                    },
+                    ElementState::Released => {
+                        if let Some(pressed) = self.ctx.mouse_mut().pressed_hint.take() {
+                            if self.pointer_hint().as_ref() == Some(&pressed) {
+                                self.ctx.trigger_hint(&pressed);
+                            }
+                            return;
+                        }
+                    },
+                }
+            }
             match state {
                 ElementState::Pressed => {
                     // Process mouse press before bindings to update the `click_state`.

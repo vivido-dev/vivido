@@ -175,6 +175,9 @@ fn snap_pixel(value: f32) -> u32 {
 
 /// Event context for one individual Vivido window.
 pub struct WindowContext {
+    pub(crate) scrollback_export_pending: bool,
+    // Dropping the editor window unlinks its private scrollback copy.
+    pub(crate) scrollback_document: Option<Arc<tempfile::TempPath>>,
     /// Messages currently presented by the terminal UI.
     pub message_buffer: MessageBuffer,
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -617,6 +620,11 @@ impl WindowContext {
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         let accessibility = {
             let document = terminal_document_enabled();
+            #[cfg(target_os = "macos")]
+            let document = document
+                && options.vivid_target == VividTarget::Terminal
+                && !display.window.is_headless()
+                && !display.window.is_embedded();
             let snapshot = if document {
                 AccessibilitySnapshot::new(
                     &terminal.lock(),
@@ -710,6 +718,8 @@ impl WindowContext {
 
         // Create context for the Vivido window.
         Ok(WindowContext {
+            scrollback_export_pending: false,
+            scrollback_document: None,
             preserve_title,
             terminal,
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -1219,6 +1229,22 @@ impl WindowContext {
             },
         };
         self.display.window.show_title(&label);
+    }
+
+    pub(crate) fn start_scrollback_export(&mut self, proxy: EventSink) -> std::io::Result<()> {
+        if self.scrollback_export_pending {
+            return Ok(());
+        }
+        let terminal = Arc::clone(&self.terminal);
+        let id = self.id();
+        std::thread::Builder::new().name("scrollback-export".into()).spawn(move || {
+            let text = terminal.lock().latest_text(usize::MAX);
+            let result =
+                crate::scrollback_export::write(&text).map(Arc::new).map_err(|err| err.to_string());
+            let _ = proxy.send_event(Event::new(EventType::ScrollbackReady(result), id));
+        })?;
+        self.scrollback_export_pending = true;
+        Ok(())
     }
 
     /// Working directory of the local shell: its OSC 7 report when available, otherwise the
@@ -2846,6 +2872,23 @@ impl WindowContext {
         }
 
         let terminal = self.terminal.lock();
+        let focused = terminal_accessibility_focused(
+            terminal.is_focused,
+            self.vivid_service.overlay_focused(),
+        );
+        let semantics = self.vivid_service.overlay_semantics();
+        #[cfg(target_os = "macos")]
+        let mut terminal = terminal;
+        #[cfg(target_os = "macos")]
+        if !accessibility.needs_document(
+            &mut terminal,
+            self.display.size_info,
+            self.display.window.title(),
+            focused,
+            semantics.as_ref(),
+        ) {
+            return;
+        }
         let mut snapshot = if terminal_document_enabled() {
             AccessibilitySnapshot::new(
                 &terminal,
@@ -2859,9 +2902,8 @@ impl WindowContext {
                 terminal.is_focused,
             )
         };
-        snapshot.semantics = self.vivid_service.overlay_semantics();
-        snapshot.focused =
-            terminal_accessibility_focused(snapshot.focused, self.vivid_service.overlay_focused());
+        snapshot.semantics = semantics;
+        snapshot.focused = focused;
         drop(terminal);
         accessibility.update(snapshot);
     }
@@ -3041,6 +3083,12 @@ impl WindowContext {
         inspect["clipboard_prompt"] = clipboard_prompt.into();
         inspect["shell_integration"] =
             self.shell_integration.map(tty::IntegratedShell::name).into();
+        #[cfg(target_os = "macos")]
+        {
+            inspect["accessibility"]["document_builds"] = json_value!(
+                self.accessibility.as_ref().map_or(0, AccessibilityState::document_builds)
+            );
+        }
         inspect
     }
 

@@ -111,6 +111,11 @@ impl std::fmt::Debug for SharedFrame {
 }
 #[cfg(all(feature = "gpu-sharing", target_os = "macos"))]
 impl SharedFrame {
+    /// Offers the original Metal mapping to a GUI before the producer finishes. The ticket
+    /// permits preparing the dependency only. Sampling still requires a successful poll.
+    pub fn import_ticket(&self) -> Option<vivid_sdk::gpu_share::PendingImport> {
+        self.pending.import_ticket()
+    }
     /// Polls its original GPU device and health without waiting for completion.
     ///
     /// # Errors
@@ -1040,11 +1045,12 @@ impl SceneRenderer {
             return Err(ScreenshotError::NoPresentedFrame);
         }
         self.gpu_health.check().map_err(|error| ScreenshotError::Readback(error.to_string()))?;
-        let pending = match pool.begin_copy(&self.device, &self.queue, &self.render_target) {
-            Ok(pending) => pending,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
-            Err(error) => return Err(ScreenshotError::Readback(error.to_string())),
-        };
+        let pending =
+            match pool.begin_importable_copy(&self.device, &self.queue, &self.render_target) {
+                Ok(pending) => pending,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
+                Err(error) => return Err(ScreenshotError::Readback(error.to_string())),
+            };
         self.gpu_health.check().map_err(|error| ScreenshotError::Readback(error.to_string()))?;
         Ok(Some(SharedFrame { pending, health: self.gpu_health.clone() }))
     }

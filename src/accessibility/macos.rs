@@ -15,9 +15,13 @@ use objc2_foundation::{
 };
 use winit::raw_window_handle::RawWindowHandle;
 
-use super::{AccessibilitySnapshot, AccessibleRange};
+use super::{AccessibilitySnapshot, AccessibleRange, OverlaySemantics};
 use crate::cli::VividTarget;
+use crate::display::SizeInfo;
 use crate::display::window::Window;
+use crate::terminal::index::Point;
+use crate::terminal::selection::Selection;
+use crate::terminal::term::Term;
 
 struct TerminalElementIvars {
     snapshot: Arc<Mutex<AccessibilitySnapshot>>,
@@ -296,6 +300,17 @@ pub(crate) struct AccessibilityState {
     snapshot: Option<Arc<Mutex<AccessibilitySnapshot>>>,
     element: Option<Retained<TerminalElement>>,
     parent: Option<Weak<NSView>>,
+    view: Option<DocumentView>,
+    document_builds: u64,
+}
+
+/// UI-owned inputs to the retained document that can change independently of parser output.
+#[derive(PartialEq)]
+struct DocumentView {
+    size: SizeInfo,
+    cursor: Point,
+    selection: Option<Selection>,
+    display_offset: usize,
 }
 
 impl AccessibilityState {
@@ -305,14 +320,28 @@ impl AccessibilityState {
         snapshot: AccessibilitySnapshot,
     ) -> Self {
         if target != VividTarget::Terminal {
-            return Self { snapshot: None, element: None, parent: None };
+            return Self {
+                snapshot: None,
+                element: None,
+                parent: None,
+                view: None,
+                document_builds: 0,
+            };
         }
         let view = match window.raw_window_handle() {
             // SAFETY: the live winit AppKit window owns this NSView; use stays on the UI thread.
             Some(RawWindowHandle::AppKit(handle)) => unsafe {
                 handle.ns_view.cast::<NSView>().as_ref()
             },
-            _ => return Self { snapshot: None, element: None, parent: None },
+            _ => {
+                return Self {
+                    snapshot: None,
+                    element: None,
+                    parent: None,
+                    view: None,
+                    document_builds: 0,
+                };
+            },
         };
         let snapshot = Arc::new(Mutex::new(snapshot));
         let element = TerminalElement::new(Arc::clone(&snapshot), view);
@@ -320,7 +349,49 @@ impl AccessibilityState {
         let children = NSArray::from_retained_slice(&[child]);
         // SAFETY: view and children are live retained AppKit objects used on their owning UI thread.
         unsafe { NSAccessibility::setAccessibilityChildren(view, Some(&children)) };
-        Self { snapshot: Some(snapshot), element: Some(element), parent: Some(Weak::new(view)) }
+        Self {
+            snapshot: Some(snapshot),
+            element: Some(element),
+            parent: Some(Weak::new(view)),
+            view: None,
+            document_builds: 1,
+        }
+    }
+
+    pub(crate) fn needs_document<T>(
+        &mut self,
+        term: &mut Term<T>,
+        size: SizeInfo,
+        title: &str,
+        focused: bool,
+        semantics: Option<&OverlaySemantics>,
+    ) -> bool {
+        let Some(shared) = &self.snapshot else { return false };
+        let view = DocumentView {
+            size,
+            cursor: term.grid().cursor.point,
+            selection: term.selection.clone(),
+            display_offset: term.grid().display_offset(),
+        };
+        // Clear the content flag under the same terminal lock held through snapshot capture.
+        // A replacement terminal starts dirty even if its cursor and dimensions match exactly.
+        let dirty = term.take_accessibility_content_dirty();
+        if !dirty && self.view.as_ref() == Some(&view) {
+            let previous = shared.lock().unwrap();
+            if previous.title == title
+                && previous.focused == focused
+                && previous.semantics.as_ref() == semantics
+            {
+                return false;
+            }
+        }
+        self.view = Some(view);
+        self.document_builds = self.document_builds.saturating_add(1);
+        true
+    }
+
+    pub(crate) fn document_builds(&self) -> u64 {
+        self.document_builds
     }
 
     pub(crate) fn update(&mut self, snapshot: AccessibilitySnapshot) {
@@ -404,4 +475,94 @@ fn to_ns_range(range: &Range<usize>) -> NSRange {
 
 fn from_ns_range(range: NSRange) -> Range<usize> {
     range.location..range.location.saturating_add(range.length)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::terminal::event::VoidListener;
+    use crate::terminal::grid::Scroll;
+    use crate::terminal::index::{Column, Line, Side};
+    use crate::terminal::selection::SelectionType;
+    use crate::terminal::term::test::TermSize;
+    use crate::terminal::vvte::ansi::Processor;
+
+    #[test]
+    fn appkit_text_area_exposes_the_retained_document_and_utf16_ranges() {
+        let size = SizeInfo::new(1200., 800., 10., 20., 0., 0., false);
+        let mut term = Term::new(Default::default(), &TermSize::new(120, 40), VoidListener);
+        term.advance(&mut Processor::new(), "🦇e\u{301}\r\n".repeat(10_040).as_bytes());
+        let document = AccessibilitySnapshot::new(&term, size, "text");
+        let visible = to_ns_range(&document.visible.utf16);
+        assert!(visible.location >= 50_000);
+        let selected = to_ns_range(&document.cursor.utf16);
+        let expected = document.text.clone();
+        let this = TerminalElement::alloc().set_ivars(TerminalElementIvars {
+            snapshot: Arc::new(Mutex::new(document)),
+            parent: Weak::default(),
+        });
+        // SAFETY: this initializes the native subclass, then calls its registered Objective-C
+        // selectors with their declared return types. None of these text getters requires a view.
+        unsafe {
+            let element: Retained<TerminalElement> = msg_send![super(this), init];
+            let value: Retained<NSString> = msg_send![&*element, accessibilityValue];
+            let count: NSInteger = msg_send![&*element, accessibilityNumberOfCharacters];
+            let range: NSRange = msg_send![&*element, accessibilityVisibleCharacterRange];
+            let cursor: NSRange = msg_send![&*element, accessibilitySelectedTextRange];
+            assert_eq!(value.to_string(), expected);
+            assert_eq!(usize::try_from(count).unwrap(), expected.encode_utf16().count());
+            assert_eq!(range, visible);
+            assert_eq!(cursor, selected);
+        }
+    }
+
+    #[test]
+    fn retained_documents_rebuild_only_for_their_changed_owner_and_view() {
+        let size = SizeInfo::new(40., 40., 10., 20., 0., 0., false);
+        let state = || AccessibilityState {
+            snapshot: Some(Arc::new(Mutex::new(AccessibilitySnapshot::window(
+                size, "test", false,
+            )))),
+            element: None,
+            parent: None,
+            view: None,
+            document_builds: 0,
+        };
+        let terminal = || Term::new(Default::default(), &TermSize::new(4, 2), VoidListener);
+        let mut a = terminal();
+        let mut b = terminal();
+        let mut left = state();
+        let mut right = state();
+        let sync = |state: &mut AccessibilityState, term: &mut Term<VoidListener>| {
+            if !state.needs_document(term, size, "test", false, None) {
+                return false;
+            }
+            *state.snapshot.as_ref().unwrap().lock().unwrap() =
+                AccessibilitySnapshot::new(term, size, "test");
+            true
+        };
+        assert!(sync(&mut left, &mut a));
+        assert!(sync(&mut right, &mut b));
+        let mut parser = Processor::new();
+        a.advance(&mut parser, "界e\u{301}\r\nrow2\r\nend".as_bytes());
+        assert!(sync(&mut left, &mut a));
+        assert_eq!(
+            left.snapshot.as_ref().unwrap().lock().unwrap().text,
+            "界e\u{301}\nrow2\nend \n"
+        );
+        assert!(!sync(&mut left, &mut a));
+        assert!(!sync(&mut right, &mut b));
+
+        a.scroll_display(Scroll::Top);
+        assert!(sync(&mut left, &mut a));
+        a.selection =
+            Some(Selection::new(SelectionType::Simple, Point::new(Line(0), Column(0)), Side::Left));
+        assert!(sync(&mut left, &mut a));
+        assert!(!sync(&mut left, &mut a));
+        a = terminal();
+        assert!(sync(&mut left, &mut a));
+        assert!(!sync(&mut right, &mut b));
+        assert_eq!(right.document_builds(), 1);
+        assert_eq!(left.document_builds(), 5);
+    }
 }

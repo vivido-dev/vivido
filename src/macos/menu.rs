@@ -1,7 +1,10 @@
 //! Native macOS application menus.
 
+use std::cell::OnceCell;
+use std::ptr;
+
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObject, Sel};
+use objc2::runtime::{AnyObject, AnyProtocol, Bool, Imp, MethodImplementation, NSObject, Sel};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send, sel};
 use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem, NSWorkspace};
 use objc2_foundation::{MainThreadMarker, NSString, NSURL, ns_string};
@@ -44,6 +47,13 @@ define_class!(
         #[unsafe(method(newWindow:))]
         fn new_window(&self, _sender: &AnyObject) {
             self.send(MenuCommand::NewWindow);
+        }
+
+        #[unsafe(method(newDockWindow:))]
+        fn new_dock_window(&self, _sender: &AnyObject) {
+            let mut options = crate::cli::WindowOptions::default();
+            options.terminal_options.working_directory = home::home_dir();
+            let _ = self.ivars().proxy.send_event(Event::new(EventType::CreateWindow(options), None));
         }
 
         #[unsafe(method(newTab:))]
@@ -99,6 +109,73 @@ impl MenuTarget {
     }
 }
 
+// AppKit calls its delegate on the main thread. The menu must survive the callback,
+// and its weak item target is retained by the File menu for the same lifetime.
+thread_local! {
+    static DOCK_MENU: OnceCell<Retained<NSMenu>> = const { OnceCell::new() };
+}
+
+extern "C-unwind" fn dock_menu(_: &AnyObject, _: Sel, _: &NSApplication) -> *const NSMenu {
+    DOCK_MENU.with(|slot| slot.get().map_or(ptr::null(), Retained::as_ptr))
+}
+
+extern "C-unwind" fn reopen(_: &AnyObject, _: Sel, _: &NSApplication, visible: Bool) -> Bool {
+    if !visible.as_bool() {
+        DOCK_MENU.with(|slot| {
+            if let Some(menu) = slot.get() {
+                menu.performActionForItemAtIndex(0);
+            }
+        });
+    }
+    visible
+}
+
+fn install_dock_menu(app: &NSApplication, mtm: MainThreadMarker, target: &MenuTarget) {
+    let Some(delegate) = app.delegate() else { return };
+    let object: &AnyObject = (*delegate).as_ref();
+    let class = object.class();
+    // Winit downcasts the installed delegate on every run-loop wake. Keep its instance,
+    // class and existing methods intact. Embedders may supply a different delegate.
+    if class.name() != c"WinitApplicationDelegate" {
+        return;
+    }
+    let Some(protocol) = AnyProtocol::get(c"NSApplicationDelegate") else { return };
+    let methods: [(Sel, Imp); 2] = [
+        (sel!(applicationDockMenu:), (dock_menu as extern "C-unwind" fn(_, _, _) -> _).__imp()),
+        (
+            sel!(applicationShouldHandleReopen:hasVisibleWindows:),
+            (reopen as extern "C-unwind" fn(_, _, _, _) -> _).__imp(),
+        ),
+    ];
+    let menu = NSMenu::initWithTitle(mtm.alloc(), ns_string!("Vivido"));
+    add_target_item(mtm, &menu, ns_string!("New OS Window"), sel!(newDockWindow:), None, target);
+    DOCK_MENU.with(|slot| {
+        let _ = slot.set(menu);
+    });
+    for (selector, implementation) in methods {
+        if class.instance_method(selector).is_some() {
+            continue;
+        }
+        // SAFETY: The protocol owns the encoding of each optional instance method. The
+        // callbacks above use its AppKit ABI, including Objective-C BOOL on both macOS
+        // architectures. class_addMethod only installs missing methods and copies the encoding.
+        unsafe {
+            let desc =
+                objc2::ffi::protocol_getMethodDescription(protocol, selector, Bool::NO, Bool::YES);
+            if !desc.types.is_null() {
+                objc2::ffi::class_addMethod(
+                    ptr::from_ref(class).cast_mut(),
+                    selector,
+                    implementation,
+                    desc.types,
+                );
+            }
+        }
+    }
+    // Refresh AppKit's cached optional selectors with the original delegate.
+    app.setDelegate(Some(&delegate));
+}
+
 struct KeyEquivalent<'a> {
     key: &'a NSString,
     modifiers: Option<NSEventModifierFlags>,
@@ -149,6 +226,8 @@ pub(crate) fn install(proxy: EventSink) {
     // through the root item's retained represented object.
     // SAFETY: `target` is a valid Objective-C object and represented objects accept any object.
     unsafe { file_root.setRepresentedObject(Some(&target)) };
+
+    install_dock_menu(&app, mtm, &target);
 
     let edit_menu = NSMenu::initWithTitle(mtm.alloc(), ns_string!("Edit"));
     for (title, selector, key) in [

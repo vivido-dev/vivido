@@ -66,6 +66,7 @@ pub mod performance;
 mod polling;
 mod scheduler;
 mod screenshot;
+mod scrollback_export;
 mod serde_replace;
 mod session;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
