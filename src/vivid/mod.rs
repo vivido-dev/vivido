@@ -2669,7 +2669,9 @@ fn dispatch_control(
     // Context-addressed requests also obey the delegated context's ceiling. Session-level
     // liveness/revocation queries retain the separately negotiated connection ceiling.
     let context_field = match record.record_type {
-        messages::CREATE_CONTEXT | messages::SET_FILE_DROP_BINDING => Some(1),
+        messages::CREATE_CONTEXT
+        | messages::SET_FILE_DROP_BINDING
+        | messages::WITHDRAW_FILE_DROP_BINDING => Some(1),
         messages::ACCEPT_FILE_DROP | messages::CANCEL_FILE_DROP => Some(2),
         messages::CREATE_SESSION_LEASE
         | messages::ADVANCE_FILE_TRANSFER
@@ -2771,15 +2773,28 @@ fn dispatch_control(
             )
             .encode(),
         ),
-        messages::SET_FILE_DROP_BINDING => {
+        messages::SET_FILE_DROP_BINDING | messages::WITHDRAW_FILE_DROP_BINDING => {
+            use vivid_protocol::file_drop::FileDropBindingOperation;
             if !session.supports(registry::FILE_DROP) {
                 return Err(ControlError::unsupported("file-drop-v1 was not negotiated"));
             }
+            let operation = if record.record_type == messages::WITHDRAW_FILE_DROP_BINDING {
+                if !session.supports(registry::FILE_DROP_WITHDRAW) {
+                    return Err(ControlError::unsupported(
+                        "file-drop-withdraw-v1 was not negotiated",
+                    ));
+                }
+                FileDropBindingOperation::Withdraw
+            } else {
+                FileDropBindingOperation::Set
+            };
             let binding =
                 vivid_protocol::file_drop::FileDropBinding::decode(record.object_id, &value)
                     .map_err(|_| ControlError::bad_message("invalid file-drop binding"))?;
             require_context_operation(session, binding.context_id, OP_RECEIVE_FILE_DROP)?;
-            if !binding.disabled() && binding.surface_id != 0 {
+            if binding.surface_id != 0
+                && (!binding.disabled() || operation == FileDropBindingOperation::Withdraw)
+            {
                 let identity = surface_identity(session, binding.context_id, binding.surface_id)?;
                 let status = shared
                     .scene
@@ -2791,9 +2806,12 @@ fn dispatch_control(
                     ));
                 }
             }
-            let grant = lock(&shared.file_drops)
-                .set_binding(session.identity, binding, true)
-                .map_err(ControlError::state)?;
+            let grant = lock(&shared.file_drops).update_binding(
+                session.identity,
+                binding,
+                operation,
+                true,
+            )?;
             (
                 messages::FILE_DROP_BOUND,
                 record.object_id,
@@ -6222,6 +6240,7 @@ fn require_context_operation(
     }
 }
 
+#[derive(Debug)]
 struct ControlError {
     code: u64,
     message: &'static str,

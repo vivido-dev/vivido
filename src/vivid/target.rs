@@ -166,6 +166,7 @@ impl TerminalTarget {
         registry::FILE_DROP,
         // Offered only when the config option is on; see `ServiceShared::offered_profiles`.
         registry::FILE_DROP_PATH,
+        registry::FILE_DROP_WITHDRAW,
         registry::LIVE_MEDIA,
         registry::OBSERVABILITY,
         registry::TERMINAL_SURFACE,

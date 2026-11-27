@@ -11,9 +11,9 @@ use std::time::Instant;
 use sha2::{Digest, Sha256};
 use vivid_protocol::file_drop::{
     self, AcceptFileDrop, AdvanceFileTransfer, CancelFileDrop, FileDropBinding,
-    FileDropBindingState, FileDropGrant, FileDropOffer, FileDropState, FileDropStatus,
-    FileDropTuple, FileFinish, FileResult, FileResultCode, FileTransferAccepted, FileTransferOpen,
-    MaximumFileData, QueryFileDrop,
+    FileDropBindingOperation, FileDropBindingState, FileDropGrant, FileDropOffer, FileDropState,
+    FileDropStatus, FileDropTuple, FileFinish, FileResult, FileResultCode, FileTransferAccepted,
+    FileTransferOpen, MaximumFileData, QueryFileDrop,
 };
 use vivid_protocol::identity::{SessionIdentity, SurfaceIdentity};
 use vivid_protocol::revision::{
@@ -23,7 +23,8 @@ use vivid_protocol::wire::ConnectionKind;
 use vivid_protocol::{messages, registry};
 
 use super::{
-    PendingConnection, Reader, ServiceShared, SessionRuntime, Writer, lock, protocol_error,
+    ControlError, PendingConnection, Reader, ServiceShared, SessionRuntime, Writer, lock,
+    protocol_error,
 };
 use crate::vivid::transport::ReadShutdown;
 
@@ -180,6 +181,7 @@ struct TransferEntry {
     generation: FileTransferGeneration,
     committed_offset: u64,
     maximum_record_body: u32,
+    idle_timeout_us: u64,
     maximum_body_bytes: u64,
     maximum_records: u64,
     active: bool,
@@ -272,7 +274,7 @@ pub(crate) struct FileDropManager {
     bindings: HashMap<BindingKey, BindingEntry>,
     offers: HashMap<(SessionIdentity, u64), OfferEntry>,
     transfers: HashMap<(SessionIdentity, u64), TransferEntry>,
-    binding_epochs: HashMap<BindingKey, (FileDropBinding, FileDropGrant)>,
+    binding_epochs: HashMap<BindingKey, (FileDropBinding, FileDropGrant, FileDropBindingOperation)>,
     next_drop_id: u64,
     next_activation: u64,
     grant_generations: HashMap<SessionIdentity, FileDropGrantGeneration>,
@@ -289,28 +291,49 @@ pub(crate) struct FileDropManager {
 const MAX_PENDING_PASTES: usize = 64;
 
 impl FileDropManager {
-    pub(crate) fn set_binding(
+    #[cfg(test)]
+    fn set_binding(
         &mut self,
         session: SessionIdentity,
         binding: FileDropBinding,
         allow: bool,
-    ) -> Result<FileDropGrant, &'static str> {
-        binding.validate(binding.surface_id).map_err(|_| "invalid file-drop binding")?;
+    ) -> Result<FileDropGrant, ControlError> {
+        self.update_binding(session, binding, FileDropBindingOperation::Set, allow)
+    }
+
+    pub(super) fn update_binding(
+        &mut self,
+        session: SessionIdentity,
+        binding: FileDropBinding,
+        operation: FileDropBindingOperation,
+        allow: bool,
+    ) -> Result<FileDropGrant, ControlError> {
+        operation
+            .validate(&binding, binding.surface_id)
+            .map_err(|_| ControlError::bad_message("invalid file-drop binding"))?;
         let key =
             BindingKey { session, context_id: binding.context_id, surface_id: binding.surface_id };
-        if let Some((previous, reply)) = self.binding_epochs.get(&key) {
+        if let Some((previous, reply, previous_operation)) = self.binding_epochs.get(&key) {
             if binding.producer_epoch < previous.producer_epoch {
-                return Err("stale file-drop binding epoch");
+                return Err(ControlError::state("stale file-drop binding epoch"));
             }
             if binding.producer_epoch == previous.producer_epoch {
-                return (binding == *previous)
+                return (binding == *previous && *previous_operation == operation)
                     .then_some(*reply)
-                    .ok_or("file-drop epoch was reused with different fields");
+                    .ok_or_else(|| {
+                        ControlError::bad_message(
+                            "file-drop epoch was reused for a different request",
+                        )
+                    });
             }
         }
 
         if binding.disabled() {
-            self.remove_binding(key);
+            if operation == FileDropBindingOperation::Withdraw {
+                self.withdraw_binding(key);
+            } else {
+                self.remove_binding(key);
+            }
             let reply = FileDropGrant {
                 producer_epoch: binding.producer_epoch,
                 grant_generation: FileDropGrantGeneration::ZERO,
@@ -327,7 +350,7 @@ impl FileDropManager {
                 idle_timeout_us: 0,
                 reason: 0,
             };
-            self.binding_epochs.insert(key, (binding, reply));
+            self.binding_epochs.insert(key, (binding, reply, operation));
             return Ok(reply);
         }
 
@@ -336,8 +359,7 @@ impl FileDropManager {
             .entry(session)
             .or_insert(FileDropGrantGeneration::ZERO)
             .advance()
-            .map_err(|_| "file-drop grant generation exhausted")?;
-        self.grant_generations.insert(session, generation);
+            .map_err(|_| ControlError::state("file-drop grant generation exhausted"))?;
         let state =
             if allow { FileDropBindingState::Enabled } else { FileDropBindingState::Denied };
         let reply = FileDropGrant {
@@ -360,7 +382,7 @@ impl FileDropManager {
             self.next_activation = self
                 .next_activation
                 .checked_add(1)
-                .ok_or("file-drop activation order exhausted")?;
+                .ok_or_else(|| ControlError::state("file-drop activation order exhausted"))?;
             self.bindings.insert(
                 key,
                 BindingEntry {
@@ -370,7 +392,8 @@ impl FileDropManager {
                 },
             );
         }
-        self.binding_epochs.insert(key, (binding, reply));
+        self.grant_generations.insert(session, generation);
+        self.binding_epochs.insert(key, (binding, reply, operation));
         Ok(reply)
     }
 
@@ -567,21 +590,13 @@ impl FileDropManager {
         }
         if let Some(transfer_id) = offer.transfer {
             if transfer_id == acceptance.transfer_id {
-                let idle_timeout_us = self
-                    .bindings
-                    .get(&BindingKey {
-                        session,
-                        context_id: acceptance.binding.context_id,
-                        surface_id: acceptance.binding.surface_id,
-                    })
-                    .ok_or("file-drop binding is no longer live")?
-                    .grant
-                    .idle_timeout_us;
+                let transfer =
+                    self.transfers.get(&(session, transfer_id)).ok_or("file transfer is absent")?;
                 return Ok(vivid_protocol::file_drop::FileDropAccepted {
                     drop_id: acceptance.binding.drop_id,
                     transfer_id,
                     transfer_generation: acceptance.transfer_generation,
-                    open_timeout_us: idle_timeout_us,
+                    open_timeout_us: transfer.idle_timeout_us,
                 });
             }
             return Err("file-drop offer was already accepted");
@@ -625,6 +640,7 @@ impl FileDropManager {
                 generation: acceptance.transfer_generation,
                 committed_offset: 0,
                 maximum_record_body: acceptance.maximum_record_body,
+                idle_timeout_us: binding.grant.idle_timeout_us,
                 maximum_body_bytes: acceptance.initial_maximum_body_bytes,
                 maximum_records: acceptance.initial_maximum_records,
                 active: false,
@@ -669,16 +685,7 @@ impl FileDropManager {
         {
             return Err("file-transfer advance has stale or impossible state");
         }
-        let idle_timeout_us = self
-            .bindings
-            .get(&BindingKey {
-                session,
-                context_id: transfer.context_id,
-                surface_id: transfer.surface_id,
-            })
-            .ok_or("file-drop binding is no longer live")?
-            .grant
-            .idle_timeout_us;
+        let idle_timeout_us = transfer.idle_timeout_us;
         // Validation is complete. Retire old I/O before publishing the replacement.
         let source = self.offers[&(session, transfer.drop_id)]
             .source
@@ -825,14 +832,7 @@ impl FileDropManager {
         session: SessionIdentity,
         open: &FileTransferOpen,
     ) -> Option<u64> {
-        let transfer = self.transfers.get(&(session, open.transfer_id))?;
-        self.bindings
-            .get(&BindingKey {
-                session,
-                context_id: transfer.context_id,
-                surface_id: transfer.surface_id,
-            })
-            .map(|binding| binding.grant.idle_timeout_us)
+        self.transfers.get(&(session, open.transfer_id)).map(|transfer| transfer.idle_timeout_us)
     }
 
     /// Record a transfer's terminal result. Returns whether a path was queued for typing.
@@ -931,15 +931,9 @@ impl FileDropManager {
                 return;
             }
             transfer.active = false;
-            if let Some(binding) = self.bindings.get(&BindingKey {
-                session,
-                context_id: transfer.context_id,
-                surface_id: transfer.surface_id,
-            }) {
-                transfer.deadline = Instant::now()
-                    .checked_add(std::time::Duration::from_micros(binding.grant.idle_timeout_us))
-                    .unwrap_or_else(Instant::now);
-            }
+            transfer.deadline = Instant::now()
+                .checked_add(std::time::Duration::from_micros(transfer.idle_timeout_us))
+                .unwrap_or_else(Instant::now);
         }
     }
 
@@ -1058,6 +1052,28 @@ impl FileDropManager {
             !remove
         });
         self.transfers.retain(|(owner, _), _| *owner != session);
+    }
+
+    fn withdraw_binding(&mut self, key: BindingKey) {
+        self.bindings.remove(&key);
+        let pending: Vec<_> = self
+            .offers
+            .iter()
+            .filter_map(|((owner, _), offer)| {
+                (*owner == key.session
+                    && offer.binding.context_id == key.context_id
+                    && offer.binding.surface_id == key.surface_id
+                    && offer.transfer.is_none()
+                    && offer.terminal.is_none()
+                    && !offer.cancelled)
+                    .then_some(CancelFileDrop { binding: offer.binding, reason: 2 })
+            })
+            .collect();
+        for cancellation in pending {
+            if self.cancel(key.session, cancellation).is_ok() {
+                self.cancellations.push((key.session, cancellation));
+            }
+        }
     }
 
     fn remove_binding(&mut self, key: BindingKey) {
@@ -1726,6 +1742,55 @@ mod tests {
             )
             .unwrap();
         transfer_id
+    }
+
+    #[test]
+    fn withdrawal_preserves_accepted_transfers_and_explicit_disable_is_owner_scoped() {
+        let first = session(1);
+        let peer = session(2);
+        let mut manager = FileDropManager::default();
+        let destination = FileDropDestination::ShellCwd;
+        accepted_drop(&mut manager, peer, destination, 7);
+        accepted_drop(&mut manager, first, destination, 7);
+        let (_, pending) = manager.offer_local_bytes("pending.bin".into(), vec![1], None);
+        let (owner, pending) = pending.unwrap();
+        assert_eq!(owner, first);
+        let mut disabled = binding(4, 0, None);
+        let withdraw = FileDropBindingOperation::Withdraw;
+        let reply = manager.update_binding(first, disabled.clone(), withdraw, true).unwrap();
+        assert_eq!(manager.update_binding(first, disabled.clone(), withdraw, true).unwrap(), reply);
+        assert_eq!(
+            manager.set_binding(first, disabled.clone(), true).unwrap_err().code,
+            messages::ERROR_BAD_MESSAGE
+        );
+        let query = QueryFileDrop { drop_id: pending.binding.drop_id };
+        assert_eq!(manager.status(first, query).unwrap().state, FileDropState::Cancelled);
+        assert_eq!(manager.service_timeouts(first)[0].binding, pending.binding);
+        let (_, next) = manager.offer_local_bytes("next.bin".into(), vec![], None);
+        assert_eq!(next.unwrap().0, peer);
+        let drop_id = manager.transfers[&(first, 7)].drop_id;
+        let advance = AdvanceFileTransfer {
+            context_id: 4,
+            surface_id: 0,
+            drop_id,
+            transfer_id: 7,
+            expected_generation: FileTransferGeneration::ONE,
+            new_generation: FileTransferGeneration::new(2),
+            committed_offset: 0,
+            maximum_body_bytes: 4096,
+            maximum_records: 1,
+        };
+        assert_eq!(
+            manager.advance(first, advance).unwrap().open_timeout_us,
+            DEFAULT_FILE_TRANSFER_IDLE_US
+        );
+        disabled.producer_epoch = FileDropEpoch::new(3);
+        manager.set_binding(first, disabled, true).unwrap();
+        assert!(!manager.transfers.contains_key(&(first, 7)));
+        let peer_drop = manager.transfers[&(peer, 7)].drop_id;
+        finish(&mut manager, peer, result(7, None, FileResultCode::Committed), false);
+        let status = manager.status(peer, QueryFileDrop { drop_id: peer_drop }).unwrap();
+        assert_eq!(status.state, FileDropState::Committed);
     }
 
     fn result(transfer_id: u64, path: Option<&str>, code: FileResultCode) -> FileResult {
