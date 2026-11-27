@@ -66,7 +66,7 @@ struct VertexOutput {
 };
 
 @group(0) @binding(0) var vivid_texture: texture_2d<f32>;
-@group(0) @binding(1) var vivid_sampler: sampler;
+@group(1) @binding(0) var vivid_sampler: sampler;
 struct SourceOptions {
     straight_alpha: u32,
 };
@@ -176,7 +176,8 @@ struct MediaTarget {
 pub struct VividMediaRenderer {
     bind_group_layout: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
-    sampler: wgpu::Sampler,
+    nearest_sampling: wgpu::BindGroup,
+    linear_sampling: wgpu::BindGroup,
     vertex_buffer: wgpu::Buffer,
     vertex_capacity_quads: usize,
     reported_item_overflow: bool,
@@ -216,12 +217,6 @@ impl VividMediaRenderer {
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
                     binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
@@ -233,13 +228,22 @@ impl VividMediaRenderer {
                 },
             ],
         });
+        let sampling_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("vivido.vivid.sampling_layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            }],
+        });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("vivido.vivid.shader"),
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("vivido.vivid.pipeline_layout"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
+            bind_group_layouts: &[Some(&bind_group_layout), Some(&sampling_layout)],
             immediate_size: 0,
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -282,17 +286,28 @@ impl VividMediaRenderer {
             multiview_mask: None,
             cache: None,
         });
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("vivido.vivid.linear_sampler"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
+        let sampling_group = |label, filter| {
+            let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some(label),
+                mag_filter: filter,
+                min_filter: filter,
+                ..Default::default()
+            });
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &sampling_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                }],
+            })
+        };
         let vertex_buffer = create_vertex_buffer(device, INITIAL_QUADS);
         Self {
             bind_group_layout,
             pipeline,
-            sampler,
+            nearest_sampling: sampling_group("vivido.vivid.nearest", wgpu::FilterMode::Nearest),
+            linear_sampling: sampling_group("vivido.vivid.linear", wgpu::FilterMode::Linear),
             vertex_buffer,
             vertex_capacity_quads: INITIAL_QUADS,
             reported_item_overflow: false,
@@ -491,6 +506,12 @@ impl VividMediaRenderer {
                     continue;
                 }
                 if let Some(track) = self.tracks.get(&item.track_key) {
+                    let sampling = if item.linear_sampling {
+                        &self.linear_sampling
+                    } else {
+                        &self.nearest_sampling
+                    };
+                    pass.set_bind_group(1, sampling, &[]);
                     pass.set_bind_group(0, &track.bind_group, &[]);
                     let start = (index * 6) as u32;
                     pass.draw(start..start + 6, 0..1);
@@ -502,6 +523,7 @@ impl VividMediaRenderer {
                     continue;
                 }
                 if let Some(texture) = self.kitty_textures.get(&quad.uid) {
+                    pass.set_bind_group(1, &self.linear_sampling, &[]);
                     pass.set_bind_group(0, &texture.bind_group, &[]);
                     let start = ((self.rendered.len() + index) * 6) as u32;
                     pass.draw(start..start + 6, 0..1);
@@ -699,10 +721,6 @@ impl VividMediaRenderer {
                 wgpu::BindGroupEntry {
                     binding: 0,
                     resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
                 },
                 wgpu::BindGroupEntry { binding: 2, resource: options.as_entire_binding() },
             ],
@@ -970,10 +988,19 @@ fn vertices(
     let output_height = fixed_to_f32(item.height) * scale_y;
     let display_width =
         item.frame.width as f32 * item.frame.sar_num as f32 / item.frame.sar_den.max(1) as f32;
-    let scale =
-        (output_width / display_width).min(output_height / item.frame.height as f32).max(0.0);
-    let width = display_width * scale;
-    let height = item.frame.height as f32 * scale;
+    let display_height = item.frame.height as f32;
+    let (width, height) = match item.fit {
+        vivid_protocol::scene::Fit::Fill => (output_width, output_height),
+        vivid_protocol::scene::Fit::None => (display_width, display_height),
+        vivid_protocol::scene::Fit::Contain | vivid_protocol::scene::Fit::Cover => {
+            let sx = output_width / display_width;
+            let sy = output_height / display_height;
+            let scale =
+                if item.fit == vivid_protocol::scene::Fit::Cover { sx.max(sy) } else { sx.min(sy) };
+            (display_width * scale, display_height * scale)
+        },
+        _ => return None,
+    };
     let quad_left = x + (output_width - width) * 0.5;
     let quad_top = y + (output_height - height) * 0.5;
     let quad_right = quad_left + width;
@@ -993,10 +1020,10 @@ fn vertices(
                 (top + fixed_to_f32(clip.height) * scale_y).min(size.height()),
             )
         });
-    let pixel_left = quad_left.max(clip_left).max(0.0);
-    let pixel_top = quad_top.max(clip_top).max(0.0);
-    let pixel_right = quad_right.min(clip_right).min(size.width());
-    let pixel_bottom = quad_bottom.min(clip_bottom).min(size.height());
+    let pixel_left = quad_left.max(x).max(clip_left).max(0.0);
+    let pixel_top = quad_top.max(y).max(clip_top).max(0.0);
+    let pixel_right = quad_right.min(x + output_width).min(clip_right).min(size.width());
+    let pixel_bottom = quad_bottom.min(y + output_height).min(clip_bottom).min(size.height());
     if pixel_left >= pixel_right || pixel_top >= pixel_bottom {
         return None;
     }

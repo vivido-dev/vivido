@@ -390,7 +390,7 @@ pub enum Subcommands {
 /// Parameters to the `test` composite command: a plan plus a session to run it in.
 ///
 /// The runner spawns a fresh headless session, executes the plan with `run-plan` semantics
-/// (NDJSON events on stdout, optional JUnit/SARIF), captures a grid dump and screenshot metadata on
+/// (NDJSON events on stdout, optional JUnit/SARIF), captures bounded sequence and geometry metadata on
 /// failure, and shuts the session down — unless `--keep-failed` preserves a failed session for
 /// post-mortem inspection.
 #[cfg(any(unix, windows))]
@@ -408,6 +408,10 @@ pub struct IpcTest {
     #[clap(long, value_name = "SIZE", default_value = "100x30")]
     pub headless_size: HeadlessSize,
 
+    /// Use fixed locale, color capabilities, font, scale and a fresh configuration.
+    #[clap(long)]
+    pub deterministic: bool,
+
     /// Keep a failed session running and print how to reattach to it.
     #[clap(long)]
     pub keep_failed: bool,
@@ -420,7 +424,7 @@ pub struct IpcTest {
     #[clap(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
     pub output: Option<PathBuf>,
 
-    /// Directory for failure captures (`<step>.grid.txt`, `<step>.screenshot.json`).
+    /// Directory for bounded failure metadata (`<step>.metadata.json`).
     #[clap(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
     pub artifacts_dir: Option<PathBuf>,
 
@@ -431,11 +435,14 @@ pub struct IpcTest {
     #[clap(long = "set", value_name = "KEY=VALUE")]
     pub set: Vec<String>,
 
-    /// Write a diagnostic bundle per failed step (frame.png, grid.json, transcript.bin,
-    /// presenter_trace.json, metadata.json). Secrets are masked in text artifacts; pixel
-    /// data in frame.png is not.
+    /// Write bounded, content-free geometry and sequence metadata per failed step.
     #[clap(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
     pub on_failure_dump: Option<PathBuf>,
+
+    /// Include terminal pixels, grid, transcript and presenter trace from a trusted fixture.
+    /// Plans that declare secrets refuse this option before executing steps.
+    #[clap(long, requires = "on_failure_dump")]
+    pub include_failure_content: bool,
 
     /// Shell program for the session's initial window; the headless default when omitted.
     #[clap(last = true, value_name = "SHELL")]
@@ -576,6 +583,49 @@ pub enum SocketMessage {
 
     /// Type literal text into a terminal.
     Typing(IpcTyping),
+    /// Deliver one sequence-guarded input batch and wait for an observation.
+    Act {
+        /// Read the bounded JSON request from this file (standard input when omitted).
+        #[clap(long, value_name = "PATH")]
+        file: Option<PathBuf>,
+    },
+
+    /// Read the application's semantic cell regions for the current viewport generation.
+    SemanticRegions(IpcTarget),
+
+    /// Replace one terminal application's bounded semantic cell regions.
+    PublishRegions {
+        /// JSON publication containing the observed incarnation and screen sequence (stdin by default).
+        #[clap(long, value_name = "PATH")]
+        file: Option<PathBuf>,
+    },
+
+    /// Grant a time-limited control lease. The credential is written to a new private file.
+    GrantControl {
+        /// Grant specification as JSON (stdin by default).
+        #[clap(long, value_name = "PATH")]
+        file: Option<PathBuf>,
+        /// New credential path in the owner's private directory.
+        #[clap(long, value_name = "PATH")]
+        output: PathBuf,
+    },
+
+    /// Revoke a control lease by window, incarnation and lease ID (JSON).
+    RevokeControl {
+        /// Revocation as JSON (stdin by default).
+        #[clap(long, value_name = "PATH")]
+        file: Option<PathBuf>,
+    },
+
+    /// Run one request over a connection restricted to the supplied lease.
+    ScopedControl {
+        /// Private lease credential from grant-control.
+        #[clap(long, value_name = "PATH")]
+        lease: PathBuf,
+        /// JSON with method and params (stdin by default).
+        #[clap(long, value_name = "PATH")]
+        file: Option<PathBuf>,
+    },
 
     /// Read terminal text.
     GetText(IpcGetText),
@@ -704,11 +754,14 @@ pub struct IpcRunPlan {
     #[clap(long = "set", value_name = "KEY=VALUE")]
     pub set: Vec<String>,
 
-    /// Write a diagnostic bundle per failed step (frame.png, grid.json, transcript.bin,
-    /// presenter_trace.json, metadata.json). Secrets are masked in text artifacts; pixel
-    /// data in frame.png is not.
+    /// Write bounded, content-free geometry and sequence metadata per failed step.
     #[clap(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
     pub on_failure_dump: Option<PathBuf>,
+
+    /// Include terminal pixels, grid, transcript and presenter trace from a trusted fixture.
+    /// Plans that declare secrets refuse this option before executing steps.
+    #[clap(long, requires = "on_failure_dump")]
+    pub include_failure_content: bool,
 }
 
 /// Parameters to the client-side `capture` composite command.
@@ -2563,12 +2616,14 @@ mod tests {
                 session: Some(String::from("smoke")),
                 headless_size: HeadlessSize::Cells { columns: 120, lines: 40 },
                 keep_failed: true,
+                deterministic: false,
                 report: IpcPlanReport::Junit,
                 output: Some(PathBuf::from("results.xml")),
                 artifacts_dir: Some(PathBuf::from("artifacts")),
                 shell: vec![String::from("sh"), String::from("-c"), String::from("echo hi"),],
                 set: Vec::new(),
                 on_failure_dump: None,
+                include_failure_content: false,
             }
         );
 

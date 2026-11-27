@@ -1,4 +1,4 @@
-//! Original authenticated receipts and input through an eight-frame native handoff.
+//! Authenticated peer receipts, pixels and input across checked source refusals.
 
 // Rust guideline compliant 2026-10-07
 use super::*;
@@ -14,6 +14,16 @@ const VIEWPORT: f32 = 4096.;
 #[test]
 #[ignore = "requires native GPU and sockets; eight authenticated peer images during private diagnosis"]
 fn authenticated_peer_stream_advances_during_private_hostile_work_diagnosis() {
+    authenticated_stream(false);
+}
+
+#[test]
+#[ignore = "requires native GPU and sockets; sustained peer stream across repeated source refusals"]
+fn authenticated_peer_stream_survives_repeated_refusals_without_reconnecting() {
+    authenticated_stream(true);
+}
+
+fn authenticated_stream(sustained: bool) {
     let _gpu = crate::display::renderer::gpu_test_lock();
     let service =
         VividService::start_with_wake(test_geometry(), std::sync::Arc::new(|_| {})).unwrap();
@@ -176,7 +186,8 @@ fn authenticated_peer_stream_advances_during_private_hostile_work_diagnosis() {
         .unwrap();
     let fresh = replacement.submit(canvas(1, 0x00ffffff)).unwrap();
     accepted(&replacement, fresh.revision());
-    let (image, _) = completed_overlay_image(&mut renderer, &size, Some(generation));
+    let (image, replacement_generation) =
+        completed_overlay_image(&mut renderer, &size, Some(generation));
     assert_eq!(fresh.wait(Duration::ZERO).unwrap(), None);
     present(&mut renderer, &image);
     let image = pixels(&renderer);
@@ -184,6 +195,23 @@ fn authenticated_peer_stream_advances_during_private_hostile_work_diagnosis() {
     assert_eq!(at(&image, 61), [144, 192, 80, 255]);
     assert_eq!(fresh.wait(Duration::from_secs(3)).unwrap(), Some(PresentationOutcome::Presented));
     replacement.close().unwrap();
+    if sustained {
+        let (peer_only, _) =
+            completed_overlay_image(&mut renderer, &size, Some(replacement_generation));
+        present(&mut renderer, &peer_only);
+        let sampled = pixels(&renderer);
+        assert_eq!(at(&sampled, 33), [255; 4]);
+        assert_eq!(at(&sampled, 61), [144, 192, 80, 255]);
+        repeated_refusals(&service, &mut renderer, &size, &owner, &peer, &neighbor);
+        let current = service.scene.track_status(peer_track).unwrap();
+        assert_eq!(current.state.channel_generation, peer_status.state.channel_generation);
+        assert_eq!(current.state.media_epoch, peer_status.state.media_epoch);
+        for runtime in &runtimes {
+            assert!(
+                live_sessions(&service).iter().any(|live| std::sync::Arc::ptr_eq(runtime, live))
+            );
+        }
+    }
     neighbor.close().unwrap();
     owner.close().unwrap();
     peer.close().unwrap();
@@ -197,5 +225,142 @@ fn authenticated_peer_stream_advances_during_private_hostile_work_diagnosis() {
     }
     eprintln!(
         "Authenticated shared-device stream: during={during:?}, worker_admitted={admitted}, shared_attempts={spent}, eight original receipts and exact-scene Unicode, bad Superseded, cached duplicate barrier, original runtimes/peer channel/epoch retained, fresh cyan and zero sessions/exports"
+    );
+}
+
+fn clipped_peer(revision: u64) -> (Canvas, [u8; 4]) {
+    use vivid_sdk::overlay::Command;
+
+    // Distinguish every frame across all 24 rounds, including revisions above 255.
+    let [high, low] = u16::try_from(revision).unwrap().to_be_bytes();
+    let expected = [low, 160 + high, 80, 255];
+    let mut scene = canvas(1, u32::from_be_bytes(expected));
+    scene.push(Command::Save).unwrap();
+    scene
+        .push(Command::Clip(Path::rectangle(Rect::new(32., 0., 32., 64.).unwrap()).unwrap()))
+        .unwrap();
+    scene
+        .fill(
+            Path::ellipse(Rect::new(16., -32., 96., 128.).unwrap()).unwrap(),
+            Brush::Solid(Color(0x2080e0ff)),
+        )
+        .unwrap();
+    scene.push(Command::Restore).unwrap();
+    (scene, expected)
+}
+
+// Use the same peer window, input lane, primary renderer and shared device throughout.
+// Each revision changes the base color and carries a clipped cubic ellipse under test.
+fn repeated_refusals(
+    service: &VividService,
+    renderer: &mut SceneRenderer,
+    size: &SizeInfo,
+    owner: &OverlaySession,
+    peer: &OverlaySession,
+    neighbor: &OverlayWindow,
+) {
+    let started = Instant::now();
+    let mut previous = [144, 192, 80, 255];
+    let mut revision = 9_u64;
+    let mut peak_exports = 0;
+    let mut maximum_control = Duration::ZERO;
+    let mut maximum_interval = Duration::ZERO;
+    let mut last = started;
+    // Bound both the duration and the number of submissions on a slow or stalled device.
+    for cycle in 1..=24 {
+        let source = owner
+            .create_window(OverlayWindowOptions::new(
+                Rect::new(0., 0., 960., 1024.).unwrap(),
+                WindowMode::Floating,
+            ))
+            .unwrap();
+        neighbor.request_focus().unwrap();
+        let initial = source.submit(canvas(1, 0xff0000ff)).unwrap();
+        accepted(&source, initial.revision());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while initial.wait(Duration::ZERO).unwrap().is_none() {
+            let (image, _) = completed_overlay_image(renderer, size, None);
+            present(renderer, &image);
+            assert!(Instant::now() < deadline, "initial source receipt stalled");
+        }
+        assert_eq!(initial.wait(Duration::ZERO).unwrap(), Some(PresentationOutcome::Presented));
+        let sampled = pixels(renderer);
+        assert_eq!(at(&sampled, 1), [255, 0, 0, 255]);
+        assert_eq!(at(&sampled, 61), previous);
+        let candidate = source.submit(canvas(2048, 0x00ff0080)).unwrap();
+        accepted(&source, candidate.revision());
+        let current = renderer.prepare_media(size, 0, &Default::default()).unwrap();
+        present(renderer, &current.overlay.unwrap());
+        let first = revision + 1;
+        let mut overlapping = 0;
+        let deadline = Instant::now() + Duration::from_secs(25);
+        loop {
+            revision += 1;
+            assert!(revision < first + 128 && Instant::now() < deadline, "refusal did not settle");
+            let (scene, expected) = clipped_peer(revision);
+            let receipt = neighbor.submit(scene).unwrap();
+            assert_eq!(receipt.revision(), revision);
+            accepted(neighbor, revision);
+            let frame_deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                assert_eq!(receipt.wait(Duration::ZERO).unwrap(), None);
+                let media = renderer.prepare_media(size, 0, &Default::default()).unwrap();
+                let image = media.overlay.expect("healthy peer still has a checked image");
+                let diagnosing = renderer.overlay_diagnosing_for_test();
+                peak_exports = peak_exports.max(renderer.overlay_allocations_for_test());
+                assert!(peak_exports <= 2);
+                present(renderer, &image);
+                let readback = pixels(renderer);
+                let observed = at(&readback, 61);
+                assert!(
+                    matches!(at(&readback, 1), [255, 0, 0, 255] | [255, 255, 255, 255]),
+                    "uncommitted source reached primary output"
+                );
+                if observed == expected {
+                    assert_eq!(at(&readback, 63), [32, 128, 224, 255]);
+                    overlapping += usize::from(diagnosing);
+                    break;
+                }
+                assert_eq!(observed, previous, "primary sampled an unrelated revision");
+                assert!(
+                    Instant::now() < frame_deadline,
+                    "current receipt did not reach primary sampling"
+                );
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(
+                receipt.wait(Duration::from_secs(3)).unwrap(),
+                Some(PresentationOutcome::Presented)
+            );
+            let control = Instant::now();
+            let status = neighbor.reconcile().unwrap();
+            maximum_control = maximum_control.max(control.elapsed());
+            assert_eq!((status.accepted_revision, status.presented_revision), (revision, revision));
+            let value = format!("continuous Ω {revision}");
+            assert!(service.overlay_keyboard(Event::Text(value.clone()), false));
+            text(peer, neighbor, revision, &value);
+            maximum_interval = maximum_interval.max(last.elapsed());
+            last = Instant::now();
+            previous = expected;
+            match candidate.wait(Duration::ZERO).unwrap() {
+                None => (),
+                Some(PresentationOutcome::Superseded) => break,
+                outcome => panic!("unexpected source outcome {outcome:?}"),
+            }
+        }
+        assert!(source.reconcile().is_err());
+        assert!(overlapping > 0, "no peer frame sampled during private diagnosis in cycle {cycle}");
+        let (_, spent) = renderer.overlay_diagnostic_stream_for_test();
+        assert!(spent <= 127);
+        eprintln!(
+            "Continuous checked stream: cycle={cycle} revisions={first}..={revision} overlapping={overlapping} shared_attempts={spent}"
+        );
+    }
+    eprintln!(
+        "Continuous checked stream: frames={} peak_exports={peak_exports} elapsed_ms={} maximum_control_us={} maximum_interval_ms={}",
+        revision - 9,
+        started.elapsed().as_millis(),
+        maximum_control.as_micros(),
+        maximum_interval.as_millis()
     );
 }

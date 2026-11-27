@@ -161,6 +161,51 @@ _arguments "${_arguments_options[@]}" : \
 ':text -- Literal UTF-8 text to write to the terminal PTY:_default' \
 && ret=0
 ;;
+(act)
+_arguments "${_arguments_options[@]}" : \
+'--file=[Read the bounded JSON request from this file (standard input when omitted)]:PATH:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(semantic-regions)
+_arguments "${_arguments_options[@]}" : \
+'-w+[Window ID. The focused window is used when this is omitted]:WINDOW_ID:_default' \
+'--window-id=[Window ID. The focused window is used when this is omitted]:WINDOW_ID:_default' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(publish-regions)
+_arguments "${_arguments_options[@]}" : \
+'--file=[JSON publication containing the observed incarnation and screen sequence (stdin by default)]:PATH:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(grant-control)
+_arguments "${_arguments_options[@]}" : \
+'--file=[Grant specification as JSON (stdin by default)]:PATH:_files' \
+'--output=[New credential path in the owner'\''s private directory]:PATH:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(revoke-control)
+_arguments "${_arguments_options[@]}" : \
+'--file=[Revocation as JSON (stdin by default)]:PATH:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(scoped-control)
+_arguments "${_arguments_options[@]}" : \
+'--lease=[Private lease credential from grant-control]:PATH:_files' \
+'--file=[JSON with method and params (stdin by default)]:PATH:_files' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
 (get-text)
 _arguments "${_arguments_options[@]}" : \
 '--rows=[Number of latest physical terminal rows to return]:ROWS:_default' \
@@ -214,9 +259,10 @@ junit\:"JUnit XML suite written to \`--output\`, in addition to the NDJSON event
 sarif\:"SARIF 2.1.0 log written to \`--output\`, in addition to the NDJSON events"))' \
 '--output=[Destination file for \`--report junit\` or \`--report sarif\`]:PATH:_files' \
 '*--set=[Set a plan variable, overriding the plan'\''s \`vars\`. Repeatable as \`--set KEY=VALUE\`]:KEY=VALUE:_default' \
-'--on-failure-dump=[Write a diagnostic bundle per failed step (frame.png, grid.json, transcript.bin, presenter_trace.json, metadata.json). Secrets are masked in text artifacts; pixel data in frame.png is not]:DIR:_files -/' \
+'--on-failure-dump=[Write bounded, content-free geometry and sequence metadata per failed step]:DIR:_files -/' \
 '(--preflight)--dry-run[Validate the plan and advertised methods without executing any step]' \
 '(--dry-run)--preflight[Execute observation steps only and report mutating steps as skipped]' \
+'--include-failure-content[Include terminal pixels, grid, transcript and presenter trace from a trusted fixture. Plans that declare secrets refuse this option before executing steps]' \
 '-h[Print help (see more with '\''--help'\'')]' \
 '--help[Print help (see more with '\''--help'\'')]' \
 && ret=0
@@ -1002,6 +1048,30 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(act)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(semantic-regions)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(publish-regions)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(grant-control)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(revoke-control)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(scoped-control)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (get-text)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -1293,10 +1363,12 @@ _arguments "${_arguments_options[@]}" : \
 junit\:"JUnit XML suite written to \`--output\`, in addition to the NDJSON events"
 sarif\:"SARIF 2.1.0 log written to \`--output\`, in addition to the NDJSON events"))' \
 '--output=[Destination file for \`--report junit\` or \`--report sarif\`]:PATH:_files' \
-'--artifacts-dir=[Directory for failure captures (\`<step>.grid.txt\`, \`<step>.screenshot.json\`)]:DIR:_files -/' \
+'--artifacts-dir=[Directory for bounded failure metadata (\`<step>.metadata.json\`)]:DIR:_files -/' \
 '*--set=[Set a plan variable, overriding the plan'\''s \`vars\`. Repeatable as \`--set KEY=VALUE\`]:KEY=VALUE:_default' \
-'--on-failure-dump=[Write a diagnostic bundle per failed step (frame.png, grid.json, transcript.bin, presenter_trace.json, metadata.json). Secrets are masked in text artifacts; pixel data in frame.png is not]:DIR:_files -/' \
+'--on-failure-dump=[Write bounded, content-free geometry and sequence metadata per failed step]:DIR:_files -/' \
+'--deterministic[Use fixed locale, color capabilities, font, scale and a fresh configuration]' \
 '--keep-failed[Keep a failed session running and print how to reattach to it]' \
+'--include-failure-content[Include terminal pixels, grid, transcript and presenter trace from a trusted fixture. Plans that declare secrets refuse this option before executing steps]' \
 '-h[Print help (see more with '\''--help'\'')]' \
 '--help[Print help (see more with '\''--help'\'')]' \
 '*::shell -- Shell program for the session'\''s initial window; the headless default when omitted:_default' \
@@ -1359,6 +1431,30 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (typing)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(act)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(semantic-regions)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(publish-regions)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(grant-control)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(revoke-control)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(scoped-control)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -1704,6 +1800,12 @@ _vivido__subcmd__help__subcmd__msg_commands() {
 'config:Update the Vivido configuration' \
 'get-config:Read runtime Vivido configuration' \
 'typing:Type literal text into a terminal' \
+'act:Deliver one sequence-guarded input batch and wait for an observation' \
+'semantic-regions:Read the application'\''s semantic cell regions for the current viewport generation' \
+'publish-regions:Replace one terminal application'\''s bounded semantic cell regions' \
+'grant-control:Grant a time-limited control lease. The credential is written to a new private file' \
+'revoke-control:Revoke a control lease by window, incarnation and lease ID (JSON)' \
+'scoped-control:Run one request over a connection restricted to the supplied lease' \
 'get-text:Read terminal text' \
 'find-text:Find pattern matches with cell and pixel rectangles' \
 'exec:Run one shell command in a window'\''s working directory and report its result' \
@@ -1731,6 +1833,11 @@ _vivido__subcmd__help__subcmd__msg_commands() {
 'subscribe:Stream automation events until interrupted' \
     )
     _describe -t commands 'vivido help msg commands' commands "$@"
+}
+(( $+functions[_vivido__subcmd__help__subcmd__msg__subcmd__act_commands] )) ||
+_vivido__subcmd__help__subcmd__msg__subcmd__act_commands() {
+    local commands; commands=()
+    _describe -t commands 'vivido help msg act commands' commands "$@"
 }
 (( $+functions[_vivido__subcmd__help__subcmd__msg__subcmd__capabilities_commands] )) ||
 _vivido__subcmd__help__subcmd__msg__subcmd__capabilities_commands() {
@@ -1796,6 +1903,11 @@ _vivido__subcmd__help__subcmd__msg__subcmd__get-grid_commands() {
 _vivido__subcmd__help__subcmd__msg__subcmd__get-text_commands() {
     local commands; commands=()
     _describe -t commands 'vivido help msg get-text commands' commands "$@"
+}
+(( $+functions[_vivido__subcmd__help__subcmd__msg__subcmd__grant-control_commands] )) ||
+_vivido__subcmd__help__subcmd__msg__subcmd__grant-control_commands() {
+    local commands; commands=()
+    _describe -t commands 'vivido help msg grant-control commands' commands "$@"
 }
 (( $+functions[_vivido__subcmd__help__subcmd__msg__subcmd__inspect_commands] )) ||
 _vivido__subcmd__help__subcmd__msg__subcmd__inspect_commands() {
@@ -1876,6 +1988,11 @@ _vivido__subcmd__help__subcmd__msg__subcmd__ping_commands() {
     local commands; commands=()
     _describe -t commands 'vivido help msg ping commands' commands "$@"
 }
+(( $+functions[_vivido__subcmd__help__subcmd__msg__subcmd__publish-regions_commands] )) ||
+_vivido__subcmd__help__subcmd__msg__subcmd__publish-regions_commands() {
+    local commands; commands=()
+    _describe -t commands 'vivido help msg publish-regions commands' commands "$@"
+}
 (( $+functions[_vivido__subcmd__help__subcmd__msg__subcmd__quit_commands] )) ||
 _vivido__subcmd__help__subcmd__msg__subcmd__quit_commands() {
     local commands; commands=()
@@ -1896,15 +2013,30 @@ _vivido__subcmd__help__subcmd__msg__subcmd__restart-terminal_commands() {
     local commands; commands=()
     _describe -t commands 'vivido help msg restart-terminal commands' commands "$@"
 }
+(( $+functions[_vivido__subcmd__help__subcmd__msg__subcmd__revoke-control_commands] )) ||
+_vivido__subcmd__help__subcmd__msg__subcmd__revoke-control_commands() {
+    local commands; commands=()
+    _describe -t commands 'vivido help msg revoke-control commands' commands "$@"
+}
 (( $+functions[_vivido__subcmd__help__subcmd__msg__subcmd__run-plan_commands] )) ||
 _vivido__subcmd__help__subcmd__msg__subcmd__run-plan_commands() {
     local commands; commands=()
     _describe -t commands 'vivido help msg run-plan commands' commands "$@"
 }
+(( $+functions[_vivido__subcmd__help__subcmd__msg__subcmd__scoped-control_commands] )) ||
+_vivido__subcmd__help__subcmd__msg__subcmd__scoped-control_commands() {
+    local commands; commands=()
+    _describe -t commands 'vivido help msg scoped-control commands' commands "$@"
+}
 (( $+functions[_vivido__subcmd__help__subcmd__msg__subcmd__screenshot_commands] )) ||
 _vivido__subcmd__help__subcmd__msg__subcmd__screenshot_commands() {
     local commands; commands=()
     _describe -t commands 'vivido help msg screenshot commands' commands "$@"
+}
+(( $+functions[_vivido__subcmd__help__subcmd__msg__subcmd__semantic-regions_commands] )) ||
+_vivido__subcmd__help__subcmd__msg__subcmd__semantic-regions_commands() {
+    local commands; commands=()
+    _describe -t commands 'vivido help msg semantic-regions commands' commands "$@"
 }
 (( $+functions[_vivido__subcmd__help__subcmd__msg__subcmd__set-geometry_commands] )) ||
 _vivido__subcmd__help__subcmd__msg__subcmd__set-geometry_commands() {
@@ -2076,6 +2208,12 @@ _vivido__subcmd__msg_commands() {
 'config:Update the Vivido configuration' \
 'get-config:Read runtime Vivido configuration' \
 'typing:Type literal text into a terminal' \
+'act:Deliver one sequence-guarded input batch and wait for an observation' \
+'semantic-regions:Read the application'\''s semantic cell regions for the current viewport generation' \
+'publish-regions:Replace one terminal application'\''s bounded semantic cell regions' \
+'grant-control:Grant a time-limited control lease. The credential is written to a new private file' \
+'revoke-control:Revoke a control lease by window, incarnation and lease ID (JSON)' \
+'scoped-control:Run one request over a connection restricted to the supplied lease' \
 'get-text:Read terminal text' \
 'find-text:Find pattern matches with cell and pixel rectangles' \
 'exec:Run one shell command in a window'\''s working directory and report its result' \
@@ -2104,6 +2242,11 @@ _vivido__subcmd__msg_commands() {
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'vivido msg commands' commands "$@"
+}
+(( $+functions[_vivido__subcmd__msg__subcmd__act_commands] )) ||
+_vivido__subcmd__msg__subcmd__act_commands() {
+    local commands; commands=()
+    _describe -t commands 'vivido msg act commands' commands "$@"
 }
 (( $+functions[_vivido__subcmd__msg__subcmd__capabilities_commands] )) ||
 _vivido__subcmd__msg__subcmd__capabilities_commands() {
@@ -2170,6 +2313,11 @@ _vivido__subcmd__msg__subcmd__get-text_commands() {
     local commands; commands=()
     _describe -t commands 'vivido msg get-text commands' commands "$@"
 }
+(( $+functions[_vivido__subcmd__msg__subcmd__grant-control_commands] )) ||
+_vivido__subcmd__msg__subcmd__grant-control_commands() {
+    local commands; commands=()
+    _describe -t commands 'vivido msg grant-control commands' commands "$@"
+}
 (( $+functions[_vivido__subcmd__msg__subcmd__help_commands] )) ||
 _vivido__subcmd__msg__subcmd__help_commands() {
     local commands; commands=(
@@ -2182,6 +2330,12 @@ _vivido__subcmd__msg__subcmd__help_commands() {
 'config:Update the Vivido configuration' \
 'get-config:Read runtime Vivido configuration' \
 'typing:Type literal text into a terminal' \
+'act:Deliver one sequence-guarded input batch and wait for an observation' \
+'semantic-regions:Read the application'\''s semantic cell regions for the current viewport generation' \
+'publish-regions:Replace one terminal application'\''s bounded semantic cell regions' \
+'grant-control:Grant a time-limited control lease. The credential is written to a new private file' \
+'revoke-control:Revoke a control lease by window, incarnation and lease ID (JSON)' \
+'scoped-control:Run one request over a connection restricted to the supplied lease' \
 'get-text:Read terminal text' \
 'find-text:Find pattern matches with cell and pixel rectangles' \
 'exec:Run one shell command in a window'\''s working directory and report its result' \
@@ -2210,6 +2364,11 @@ _vivido__subcmd__msg__subcmd__help_commands() {
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'vivido msg help commands' commands "$@"
+}
+(( $+functions[_vivido__subcmd__msg__subcmd__help__subcmd__act_commands] )) ||
+_vivido__subcmd__msg__subcmd__help__subcmd__act_commands() {
+    local commands; commands=()
+    _describe -t commands 'vivido msg help act commands' commands "$@"
 }
 (( $+functions[_vivido__subcmd__msg__subcmd__help__subcmd__capabilities_commands] )) ||
 _vivido__subcmd__msg__subcmd__help__subcmd__capabilities_commands() {
@@ -2275,6 +2434,11 @@ _vivido__subcmd__msg__subcmd__help__subcmd__get-grid_commands() {
 _vivido__subcmd__msg__subcmd__help__subcmd__get-text_commands() {
     local commands; commands=()
     _describe -t commands 'vivido msg help get-text commands' commands "$@"
+}
+(( $+functions[_vivido__subcmd__msg__subcmd__help__subcmd__grant-control_commands] )) ||
+_vivido__subcmd__msg__subcmd__help__subcmd__grant-control_commands() {
+    local commands; commands=()
+    _describe -t commands 'vivido msg help grant-control commands' commands "$@"
 }
 (( $+functions[_vivido__subcmd__msg__subcmd__help__subcmd__help_commands] )) ||
 _vivido__subcmd__msg__subcmd__help__subcmd__help_commands() {
@@ -2360,6 +2524,11 @@ _vivido__subcmd__msg__subcmd__help__subcmd__ping_commands() {
     local commands; commands=()
     _describe -t commands 'vivido msg help ping commands' commands "$@"
 }
+(( $+functions[_vivido__subcmd__msg__subcmd__help__subcmd__publish-regions_commands] )) ||
+_vivido__subcmd__msg__subcmd__help__subcmd__publish-regions_commands() {
+    local commands; commands=()
+    _describe -t commands 'vivido msg help publish-regions commands' commands "$@"
+}
 (( $+functions[_vivido__subcmd__msg__subcmd__help__subcmd__quit_commands] )) ||
 _vivido__subcmd__msg__subcmd__help__subcmd__quit_commands() {
     local commands; commands=()
@@ -2380,15 +2549,30 @@ _vivido__subcmd__msg__subcmd__help__subcmd__restart-terminal_commands() {
     local commands; commands=()
     _describe -t commands 'vivido msg help restart-terminal commands' commands "$@"
 }
+(( $+functions[_vivido__subcmd__msg__subcmd__help__subcmd__revoke-control_commands] )) ||
+_vivido__subcmd__msg__subcmd__help__subcmd__revoke-control_commands() {
+    local commands; commands=()
+    _describe -t commands 'vivido msg help revoke-control commands' commands "$@"
+}
 (( $+functions[_vivido__subcmd__msg__subcmd__help__subcmd__run-plan_commands] )) ||
 _vivido__subcmd__msg__subcmd__help__subcmd__run-plan_commands() {
     local commands; commands=()
     _describe -t commands 'vivido msg help run-plan commands' commands "$@"
 }
+(( $+functions[_vivido__subcmd__msg__subcmd__help__subcmd__scoped-control_commands] )) ||
+_vivido__subcmd__msg__subcmd__help__subcmd__scoped-control_commands() {
+    local commands; commands=()
+    _describe -t commands 'vivido msg help scoped-control commands' commands "$@"
+}
 (( $+functions[_vivido__subcmd__msg__subcmd__help__subcmd__screenshot_commands] )) ||
 _vivido__subcmd__msg__subcmd__help__subcmd__screenshot_commands() {
     local commands; commands=()
     _describe -t commands 'vivido msg help screenshot commands' commands "$@"
+}
+(( $+functions[_vivido__subcmd__msg__subcmd__help__subcmd__semantic-regions_commands] )) ||
+_vivido__subcmd__msg__subcmd__help__subcmd__semantic-regions_commands() {
+    local commands; commands=()
+    _describe -t commands 'vivido msg help semantic-regions commands' commands "$@"
 }
 (( $+functions[_vivido__subcmd__msg__subcmd__help__subcmd__set-geometry_commands] )) ||
 _vivido__subcmd__msg__subcmd__help__subcmd__set-geometry_commands() {
@@ -2673,6 +2857,11 @@ _vivido__subcmd__msg__subcmd__ping_commands() {
     local commands; commands=()
     _describe -t commands 'vivido msg ping commands' commands "$@"
 }
+(( $+functions[_vivido__subcmd__msg__subcmd__publish-regions_commands] )) ||
+_vivido__subcmd__msg__subcmd__publish-regions_commands() {
+    local commands; commands=()
+    _describe -t commands 'vivido msg publish-regions commands' commands "$@"
+}
 (( $+functions[_vivido__subcmd__msg__subcmd__quit_commands] )) ||
 _vivido__subcmd__msg__subcmd__quit_commands() {
     local commands; commands=()
@@ -2693,15 +2882,30 @@ _vivido__subcmd__msg__subcmd__restart-terminal_commands() {
     local commands; commands=()
     _describe -t commands 'vivido msg restart-terminal commands' commands "$@"
 }
+(( $+functions[_vivido__subcmd__msg__subcmd__revoke-control_commands] )) ||
+_vivido__subcmd__msg__subcmd__revoke-control_commands() {
+    local commands; commands=()
+    _describe -t commands 'vivido msg revoke-control commands' commands "$@"
+}
 (( $+functions[_vivido__subcmd__msg__subcmd__run-plan_commands] )) ||
 _vivido__subcmd__msg__subcmd__run-plan_commands() {
     local commands; commands=()
     _describe -t commands 'vivido msg run-plan commands' commands "$@"
 }
+(( $+functions[_vivido__subcmd__msg__subcmd__scoped-control_commands] )) ||
+_vivido__subcmd__msg__subcmd__scoped-control_commands() {
+    local commands; commands=()
+    _describe -t commands 'vivido msg scoped-control commands' commands "$@"
+}
 (( $+functions[_vivido__subcmd__msg__subcmd__screenshot_commands] )) ||
 _vivido__subcmd__msg__subcmd__screenshot_commands() {
     local commands; commands=()
     _describe -t commands 'vivido msg screenshot commands' commands "$@"
+}
+(( $+functions[_vivido__subcmd__msg__subcmd__semantic-regions_commands] )) ||
+_vivido__subcmd__msg__subcmd__semantic-regions_commands() {
+    local commands; commands=()
+    _describe -t commands 'vivido msg semantic-regions commands' commands "$@"
 }
 (( $+functions[_vivido__subcmd__msg__subcmd__set-geometry_commands] )) ||
 _vivido__subcmd__msg__subcmd__set-geometry_commands() {

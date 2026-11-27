@@ -15,7 +15,7 @@ use vivid_protocol::revision::{
     ChannelGeneration, SceneRevision, SurfaceGeneration, SurfaceRevision, TargetGeneration,
     TrackRevision,
 };
-use vivid_protocol::scene::SceneNode;
+use vivid_protocol::scene::{Fit, SceneNode};
 
 use crate::vivid::target::{ClipRect, NodePlacement, PresentationTarget};
 use vivid_protocol::surface::SurfaceDefinition;
@@ -88,6 +88,8 @@ pub struct RenderItem {
     pub y: i64,
     pub width: i64,
     pub height: i64,
+    pub fit: Fit,
+    pub linear_sampling: bool,
     pub text_anchored: bool,
     pub text_layer: u64,
     pub z_index: i64,
@@ -294,6 +296,8 @@ struct RetainedPoster {
     y: i64,
     width: i64,
     height: i64,
+    fit: Fit,
+    linear_sampling: bool,
     text_layer: u64,
     z_index: i64,
     clip: Option<ClipRect>,
@@ -2204,6 +2208,8 @@ impl SharedScene {
                     height,
                     text_anchored,
                     text_layer,
+                    fit: node.fit,
+                    linear_sampling: node.linear_sampling,
                     z_index: node.z_index,
                     clip,
                     frame: frame.clone(),
@@ -2253,6 +2259,8 @@ impl SharedScene {
                 height: poster.height,
                 text_anchored: true,
                 text_layer: poster.text_layer,
+                fit: poster.fit,
+                linear_sampling: poster.linear_sampling,
                 z_index: poster.z_index,
                 clip,
                 frame: poster.frame.clone(),
@@ -2449,6 +2457,8 @@ fn retained_poster(
             width,
             height,
             text_layer,
+            fit: node.fit,
+            linear_sampling: node.linear_sampling,
             z_index: node.z_index,
             clip: target.clip(node),
             frame: frame.clone(),

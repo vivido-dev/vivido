@@ -85,6 +85,10 @@ impl Transcript {
                 "end_offset": self.end_offset,
             })));
         }
+        Ok(self.retained_bytes(start, max_bytes))
+    }
+
+    fn retained_bytes(&self, start: u64, max_bytes: usize) -> Vec<u8> {
         let relative = usize::try_from(start.saturating_sub(self.oldest_offset))
             .unwrap_or(usize::MAX)
             .min(self.bytes.len());
@@ -100,7 +104,7 @@ impl Transcript {
         if end > front.len() {
             data.extend_from_slice(&back[relative.saturating_sub(front.len())..end - front.len()]);
         }
-        Ok(data)
+        data
     }
 
     /// Read the newest bytes, or bytes after an explicit absolute offset.
@@ -158,6 +162,7 @@ pub struct ScreenChange {
 
 #[derive(Debug)]
 pub struct AutomationWindowState {
+    pub(crate) act: crate::event::guarded_act::ActState,
     pub creation_index: u64,
     pub screen_sequence: u64,
     pub frame_sequence: u64,
@@ -275,6 +280,7 @@ pub enum TextScope {
 impl AutomationWindowState {
     pub fn new(creation_index: u64, transcript: Arc<Mutex<Transcript>>) -> Self {
         Self {
+            act: Default::default(),
             creation_index,
             screen_sequence: 0,
             frame_sequence: 0,
@@ -496,7 +502,8 @@ struct Subscriber {
 
 impl Subscriber {
     fn matches(&self, event: &StoredEvent) -> bool {
-        if !self.kinds.is_empty() && !self.kinds.contains(&event.kind) {
+        let output_gap = event.kind == "overflow" && self.kinds.contains("output");
+        if !self.kinds.is_empty() && !self.kinds.contains(&event.kind) && !output_gap {
             return false;
         }
         if self.all_windows {
@@ -567,6 +574,31 @@ impl AutomationHub {
 
     pub fn emit(&mut self, window_id: Option<u64>, kind: &str, data: Value) -> u64 {
         self.emit_payload(window_id, kind, StoredPayload::Json(data))
+    }
+
+    /// A coalesced PTY notification can fall behind the transcript. Preserve the retained
+    /// prefix/suffix boundary explicitly so live and replaying consumers can recover.
+    pub fn publish_pty_range(
+        &mut self,
+        window_id: u64,
+        transcript: &Mutex<Transcript>,
+        start: u64,
+        end: u64,
+    ) {
+        let (oldest, retained, bytes) = {
+            let transcript = transcript.lock().unwrap();
+            let oldest = transcript.oldest_offset();
+            let retained = start.max(oldest);
+            let length = usize::try_from(end.saturating_sub(retained)).unwrap_or(usize::MAX);
+            (oldest, retained, transcript.retained_bytes(retained, length))
+        };
+        let lost_end = end.min(oldest);
+        if start < lost_end {
+            self.emit(Some(window_id), "overflow", json!({
+                "first_dropped_offset":start, "end_dropped_offset":lost_end, "oldest_offset":oldest,
+            }));
+        }
+        self.emit_output(window_id, retained, &bytes);
     }
 
     pub fn emit_output(&mut self, window_id: u64, start: u64, bytes: &[u8]) {
@@ -919,6 +951,41 @@ mod tests {
         // A read running past the end returns exactly the retained remainder.
         assert_eq!(transcript.range(end - 3, 1000).unwrap().len(), 3);
         assert!(transcript.range(end, 1000).unwrap().is_empty());
+    }
+
+    #[test]
+    fn coalesced_pty_output_keeps_retained_suffix_and_replays_the_missing_offsets() {
+        let mut transcript = Transcript::default();
+        transcript.append(&vec![b'x'; TRANSCRIPT_CAPACITY + 4]);
+        let transcript = std::sync::Mutex::new(transcript);
+        let mut hub = AutomationHub::default();
+        hub.publish_pty_range(7, &transcript, 1, 8);
+        assert_eq!(hub.replay.len(), 2);
+        let gap = &hub.replay[0];
+        assert_eq!(gap.kind, "overflow");
+        assert_eq!(gap.window_id, Some(7));
+        assert_eq!(
+            gap.payload.to_value(),
+            json!({"first_dropped_offset":1,"end_dropped_offset":4,"oldest_offset":4})
+        );
+        assert!(
+            matches!(&hub.replay[1].payload,StoredPayload::Output {start_offset:4,end_offset:8,bytes} if bytes == b"xxxx")
+        );
+        hub.publish_pty_range(7, &transcript, 0, 2);
+        assert_eq!(hub.replay.len(), 3);
+        assert_eq!(hub.replay[2].payload.to_value()["end_dropped_offset"], 2);
+        let (connection, _receiver) = crate::polling::ipc::test_connection();
+        let sub = super::Subscriber {
+            id: 1,
+            connection,
+            window_id: Some(7),
+            all_windows: false,
+            kinds: ["output".to_owned()].into_iter().collect(),
+            overflow: None,
+            queued_events: Default::default(),
+        };
+        assert!(sub.matches(&hub.replay[0]));
+        assert!(!(super::Subscriber { window_id: Some(8), ..sub }).matches(&hub.replay[0]));
     }
 
     #[test]

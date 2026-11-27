@@ -1751,6 +1751,7 @@ impl WindowContext {
 
     #[cfg(any(unix, windows))]
     pub(crate) fn complete_client_reset(&mut self) {
+        self.automation.act.invalidate(IpcError::new("stale_target", "terminal reset or replaced"));
         self.client_health = ClientHealth::Healthy;
         self.display.progress.clear();
         self.dirty = true;
@@ -2923,6 +2924,8 @@ impl WindowContext {
         json_value!({
             "window_id": self.ipc_window_id,
             "creation_index": self.automation.creation_index,
+            "act_incarnation": self.automation.act.incarnation(),
+            "last_act_key": self.automation.act.last_key(),
             "title": self.display.window.title(),
             "focused": terminal.is_focused,
             "occluded": self.occluded,
@@ -3656,6 +3659,16 @@ impl WindowContext {
                 let window_id = self.id();
                 thread::spawn_named("screenshot encoder", move || {
                     match screenshot::save(pixels) {
+                        Ok(path) if !pending.connection.may_deliver_capture() => {
+                            let _ = std::fs::remove_file(path);
+                            pending.connection.error(
+                                pending.request_id,
+                                IpcError::new(
+                                    "control_denied",
+                                    "control grant ended during capture",
+                                ),
+                            );
+                        },
                         Ok(path) => match path.to_str() {
                             Some(path) => {
                                 let mut result = pending.metadata;
@@ -3722,6 +3735,7 @@ impl WindowContext {
     /// Complete every outstanding IPC operation before the window disappears.
     #[cfg(any(unix, windows))]
     pub fn fail_automation_requests(&mut self, code: &str, message: &str) {
+        self.automation.act.invalidate(IpcError::new(code, message));
         for pending in self.automation.pending_writes.drain(..) {
             pending.connection.error(pending.request_id, IpcError::new(code, message));
         }

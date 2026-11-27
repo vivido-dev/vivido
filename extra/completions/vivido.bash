@@ -58,6 +58,9 @@ _vivido() {
             vivido__subcmd__help,test)
                 cmd="vivido__subcmd__help__subcmd__test"
                 ;;
+            vivido__subcmd__help__subcmd__msg,act)
+                cmd="vivido__subcmd__help__subcmd__msg__subcmd__act"
+                ;;
             vivido__subcmd__help__subcmd__msg,capabilities)
                 cmd="vivido__subcmd__help__subcmd__msg__subcmd__capabilities"
                 ;;
@@ -97,6 +100,9 @@ _vivido() {
             vivido__subcmd__help__subcmd__msg,get-text)
                 cmd="vivido__subcmd__help__subcmd__msg__subcmd__get__subcmd__text"
                 ;;
+            vivido__subcmd__help__subcmd__msg,grant-control)
+                cmd="vivido__subcmd__help__subcmd__msg__subcmd__grant__subcmd__control"
+                ;;
             vivido__subcmd__help__subcmd__msg,inspect)
                 cmd="vivido__subcmd__help__subcmd__msg__subcmd__inspect"
                 ;;
@@ -115,6 +121,9 @@ _vivido() {
             vivido__subcmd__help__subcmd__msg,ping)
                 cmd="vivido__subcmd__help__subcmd__msg__subcmd__ping"
                 ;;
+            vivido__subcmd__help__subcmd__msg,publish-regions)
+                cmd="vivido__subcmd__help__subcmd__msg__subcmd__publish__subcmd__regions"
+                ;;
             vivido__subcmd__help__subcmd__msg,quit)
                 cmd="vivido__subcmd__help__subcmd__msg__subcmd__quit"
                 ;;
@@ -127,11 +136,20 @@ _vivido() {
             vivido__subcmd__help__subcmd__msg,restart-terminal)
                 cmd="vivido__subcmd__help__subcmd__msg__subcmd__restart__subcmd__terminal"
                 ;;
+            vivido__subcmd__help__subcmd__msg,revoke-control)
+                cmd="vivido__subcmd__help__subcmd__msg__subcmd__revoke__subcmd__control"
+                ;;
             vivido__subcmd__help__subcmd__msg,run-plan)
                 cmd="vivido__subcmd__help__subcmd__msg__subcmd__run__subcmd__plan"
                 ;;
+            vivido__subcmd__help__subcmd__msg,scoped-control)
+                cmd="vivido__subcmd__help__subcmd__msg__subcmd__scoped__subcmd__control"
+                ;;
             vivido__subcmd__help__subcmd__msg,screenshot)
                 cmd="vivido__subcmd__help__subcmd__msg__subcmd__screenshot"
+                ;;
+            vivido__subcmd__help__subcmd__msg,semantic-regions)
+                cmd="vivido__subcmd__help__subcmd__msg__subcmd__semantic__subcmd__regions"
                 ;;
             vivido__subcmd__help__subcmd__msg,set-geometry)
                 cmd="vivido__subcmd__help__subcmd__msg__subcmd__set__subcmd__geometry"
@@ -232,6 +250,9 @@ _vivido() {
             vivido__subcmd__help__subcmd__msg__subcmd__wait,vivid-track)
                 cmd="vivido__subcmd__help__subcmd__msg__subcmd__wait__subcmd__vivid__subcmd__track"
                 ;;
+            vivido__subcmd__msg,act)
+                cmd="vivido__subcmd__msg__subcmd__act"
+                ;;
             vivido__subcmd__msg,capabilities)
                 cmd="vivido__subcmd__msg__subcmd__capabilities"
                 ;;
@@ -271,6 +292,9 @@ _vivido() {
             vivido__subcmd__msg,get-text)
                 cmd="vivido__subcmd__msg__subcmd__get__subcmd__text"
                 ;;
+            vivido__subcmd__msg,grant-control)
+                cmd="vivido__subcmd__msg__subcmd__grant__subcmd__control"
+                ;;
             vivido__subcmd__msg,help)
                 cmd="vivido__subcmd__msg__subcmd__help"
                 ;;
@@ -292,6 +316,9 @@ _vivido() {
             vivido__subcmd__msg,ping)
                 cmd="vivido__subcmd__msg__subcmd__ping"
                 ;;
+            vivido__subcmd__msg,publish-regions)
+                cmd="vivido__subcmd__msg__subcmd__publish__subcmd__regions"
+                ;;
             vivido__subcmd__msg,quit)
                 cmd="vivido__subcmd__msg__subcmd__quit"
                 ;;
@@ -304,11 +331,20 @@ _vivido() {
             vivido__subcmd__msg,restart-terminal)
                 cmd="vivido__subcmd__msg__subcmd__restart__subcmd__terminal"
                 ;;
+            vivido__subcmd__msg,revoke-control)
+                cmd="vivido__subcmd__msg__subcmd__revoke__subcmd__control"
+                ;;
             vivido__subcmd__msg,run-plan)
                 cmd="vivido__subcmd__msg__subcmd__run__subcmd__plan"
                 ;;
+            vivido__subcmd__msg,scoped-control)
+                cmd="vivido__subcmd__msg__subcmd__scoped__subcmd__control"
+                ;;
             vivido__subcmd__msg,screenshot)
                 cmd="vivido__subcmd__msg__subcmd__screenshot"
+                ;;
+            vivido__subcmd__msg,semantic-regions)
+                cmd="vivido__subcmd__msg__subcmd__semantic__subcmd__regions"
                 ;;
             vivido__subcmd__msg,set-geometry)
                 cmd="vivido__subcmd__msg__subcmd__set__subcmd__geometry"
@@ -336,6 +372,9 @@ _vivido() {
                 ;;
             vivido__subcmd__msg,wait)
                 cmd="vivido__subcmd__msg__subcmd__wait"
+                ;;
+            vivido__subcmd__msg__subcmd__help,act)
+                cmd="vivido__subcmd__msg__subcmd__help__subcmd__act"
                 ;;
             vivido__subcmd__msg__subcmd__help,capabilities)
                 cmd="vivido__subcmd__msg__subcmd__help__subcmd__capabilities"
@@ -376,6 +415,9 @@ _vivido() {
             vivido__subcmd__msg__subcmd__help,get-text)
                 cmd="vivido__subcmd__msg__subcmd__help__subcmd__get__subcmd__text"
                 ;;
+            vivido__subcmd__msg__subcmd__help,grant-control)
+                cmd="vivido__subcmd__msg__subcmd__help__subcmd__grant__subcmd__control"
+                ;;
             vivido__subcmd__msg__subcmd__help,help)
                 cmd="vivido__subcmd__msg__subcmd__help__subcmd__help"
                 ;;
@@ -397,6 +439,9 @@ _vivido() {
             vivido__subcmd__msg__subcmd__help,ping)
                 cmd="vivido__subcmd__msg__subcmd__help__subcmd__ping"
                 ;;
+            vivido__subcmd__msg__subcmd__help,publish-regions)
+                cmd="vivido__subcmd__msg__subcmd__help__subcmd__publish__subcmd__regions"
+                ;;
             vivido__subcmd__msg__subcmd__help,quit)
                 cmd="vivido__subcmd__msg__subcmd__help__subcmd__quit"
                 ;;
@@ -409,11 +454,20 @@ _vivido() {
             vivido__subcmd__msg__subcmd__help,restart-terminal)
                 cmd="vivido__subcmd__msg__subcmd__help__subcmd__restart__subcmd__terminal"
                 ;;
+            vivido__subcmd__msg__subcmd__help,revoke-control)
+                cmd="vivido__subcmd__msg__subcmd__help__subcmd__revoke__subcmd__control"
+                ;;
             vivido__subcmd__msg__subcmd__help,run-plan)
                 cmd="vivido__subcmd__msg__subcmd__help__subcmd__run__subcmd__plan"
                 ;;
+            vivido__subcmd__msg__subcmd__help,scoped-control)
+                cmd="vivido__subcmd__msg__subcmd__help__subcmd__scoped__subcmd__control"
+                ;;
             vivido__subcmd__msg__subcmd__help,screenshot)
                 cmd="vivido__subcmd__msg__subcmd__help__subcmd__screenshot"
+                ;;
+            vivido__subcmd__msg__subcmd__help,semantic-regions)
+                cmd="vivido__subcmd__msg__subcmd__help__subcmd__semantic__subcmd__regions"
                 ;;
             vivido__subcmd__msg__subcmd__help,set-geometry)
                 cmd="vivido__subcmd__msg__subcmd__help__subcmd__set__subcmd__geometry"
@@ -952,8 +1006,22 @@ _vivido() {
             return 0
             ;;
         vivido__subcmd__help__subcmd__msg)
-            opts="create-window close-window quit ping reset-terminal restart-terminal config get-config typing get-text find-text exec screenshot capabilities run-plan capture key paste drop-file mouse resize set-geometry set-visible set-level focus signal list-windows inspect diagnose vivid get-grid wait transcript subscribe"
+            opts="create-window close-window quit ping reset-terminal restart-terminal config get-config typing act semantic-regions publish-regions grant-control revoke-control scoped-control get-text find-text exec screenshot capabilities run-plan capture key paste drop-file mouse resize set-geometry set-visible set-level focus signal list-windows inspect diagnose vivid get-grid wait transcript subscribe"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        vivido__subcmd__help__subcmd__msg__subcmd__act)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
@@ -1134,6 +1202,20 @@ _vivido() {
             return 0
             ;;
         vivido__subcmd__help__subcmd__msg__subcmd__get__subcmd__text)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        vivido__subcmd__help__subcmd__msg__subcmd__grant__subcmd__control)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -1343,6 +1425,20 @@ _vivido() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        vivido__subcmd__help__subcmd__msg__subcmd__publish__subcmd__regions)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         vivido__subcmd__help__subcmd__msg__subcmd__quit)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
@@ -1399,6 +1495,20 @@ _vivido() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        vivido__subcmd__help__subcmd__msg__subcmd__revoke__subcmd__control)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         vivido__subcmd__help__subcmd__msg__subcmd__run__subcmd__plan)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
@@ -1413,7 +1523,35 @@ _vivido() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        vivido__subcmd__help__subcmd__msg__subcmd__scoped__subcmd__control)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         vivido__subcmd__help__subcmd__msg__subcmd__screenshot)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        vivido__subcmd__help__subcmd__msg__subcmd__semantic__subcmd__regions)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -1828,7 +1966,7 @@ _vivido() {
             return 0
             ;;
         vivido__subcmd__msg)
-            opts="-s -t -h --socket --target --help create-window close-window quit ping reset-terminal restart-terminal config get-config typing get-text find-text exec screenshot capabilities run-plan capture key paste drop-file mouse resize set-geometry set-visible set-level focus signal list-windows inspect diagnose vivid get-grid wait transcript subscribe help"
+            opts="-s -t -h --socket --target --help create-window close-window quit ping reset-terminal restart-terminal config get-config typing act semantic-regions publish-regions grant-control revoke-control scoped-control get-text find-text exec screenshot capabilities run-plan capture key paste drop-file mouse resize set-geometry set-visible set-level focus signal list-windows inspect diagnose vivid get-grid wait transcript subscribe help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -1869,6 +2007,24 @@ _vivido() {
                     return 0
                     ;;
                 -t)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        vivido__subcmd__msg__subcmd__act)
+            opts="-h --file --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --file)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -2260,9 +2416,45 @@ _vivido() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
-        vivido__subcmd__msg__subcmd__help)
-            opts="create-window close-window quit ping reset-terminal restart-terminal config get-config typing get-text find-text exec screenshot capabilities run-plan capture key paste drop-file mouse resize set-geometry set-visible set-level focus signal list-windows inspect diagnose vivid get-grid wait transcript subscribe help"
+        vivido__subcmd__msg__subcmd__grant__subcmd__control)
+            opts="-h --file --output --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --file)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --output)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        vivido__subcmd__msg__subcmd__help)
+            opts="create-window close-window quit ping reset-terminal restart-terminal config get-config typing act semantic-regions publish-regions grant-control revoke-control scoped-control get-text find-text exec screenshot capabilities run-plan capture key paste drop-file mouse resize set-geometry set-visible set-level focus signal list-windows inspect diagnose vivid get-grid wait transcript subscribe help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        vivido__subcmd__msg__subcmd__help__subcmd__act)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
@@ -2443,6 +2635,20 @@ _vivido() {
             return 0
             ;;
         vivido__subcmd__msg__subcmd__help__subcmd__get__subcmd__text)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        vivido__subcmd__msg__subcmd__help__subcmd__grant__subcmd__control)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -2666,6 +2872,20 @@ _vivido() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        vivido__subcmd__msg__subcmd__help__subcmd__publish__subcmd__regions)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         vivido__subcmd__msg__subcmd__help__subcmd__quit)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
@@ -2722,6 +2942,20 @@ _vivido() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        vivido__subcmd__msg__subcmd__help__subcmd__revoke__subcmd__control)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         vivido__subcmd__msg__subcmd__help__subcmd__run__subcmd__plan)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
@@ -2736,7 +2970,35 @@ _vivido() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        vivido__subcmd__msg__subcmd__help__subcmd__scoped__subcmd__control)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         vivido__subcmd__msg__subcmd__help__subcmd__screenshot)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        vivido__subcmd__msg__subcmd__help__subcmd__semantic__subcmd__regions)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -3816,6 +4078,24 @@ _vivido() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        vivido__subcmd__msg__subcmd__publish__subcmd__regions)
+            opts="-h --file --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --file)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         vivido__subcmd__msg__subcmd__quit)
             opts="-h --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
@@ -3912,8 +4192,26 @@ _vivido() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        vivido__subcmd__msg__subcmd__revoke__subcmd__control)
+            opts="-h --file --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --file)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         vivido__subcmd__msg__subcmd__run__subcmd__plan)
-            opts="-h --file --dry-run --preflight --report --output --set --on-failure-dump --help"
+            opts="-h --file --dry-run --preflight --report --output --set --on-failure-dump --include-failure-content --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -3971,8 +4269,52 @@ _vivido() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        vivido__subcmd__msg__subcmd__scoped__subcmd__control)
+            opts="-h --lease --file --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --lease)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --file)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         vivido__subcmd__msg__subcmd__screenshot)
             opts="-w -h --window-id --json --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --window-id)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                -w)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        vivido__subcmd__msg__subcmd__semantic__subcmd__regions)
+            opts="-w -h --window-id --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -5016,7 +5358,7 @@ _vivido() {
             return 0
             ;;
         vivido__subcmd__test)
-            opts="-h --file --session --headless-size --keep-failed --report --output --artifacts-dir --set --on-failure-dump --help"
+            opts="-h --file --session --headless-size --deterministic --keep-failed --report --output --artifacts-dir --set --on-failure-dump --include-failure-content --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0

@@ -19,9 +19,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::cli::{
-    IpcAutomationPlan, IpcAutomationPlanStep, IpcCapture, IpcGetText, IpcMouseAction,
-    IpcPlanErrorPolicy, IpcPlanReport, IpcRunPlan, IpcScreenshot, IpcTest, IpcVividCommand,
-    IpcWait, IpcWaitCondition, MessageOptions, Options, SocketMessage,
+    IpcAutomationPlan, IpcAutomationPlanStep, IpcCapture, IpcMouseAction, IpcPlanErrorPolicy,
+    IpcPlanReport, IpcRunPlan, IpcTest, IpcVividCommand, IpcWait, IpcWaitCondition, MessageOptions,
+    Options, SocketMessage,
 };
 use crate::client_fault::{self, ClientFaultClass};
 use crate::event::{Event, EventSink, EventType};
@@ -96,6 +96,12 @@ pub const METHODS: &[&str] = &[
     "config",
     "get_config",
     "typing",
+    "act",
+    "control_status",
+    "grant_control",
+    "revoke_control",
+    "semantic_regions",
+    "publish_regions",
     "get_text",
     "find_text",
     "screenshot",
@@ -192,6 +198,8 @@ fn method_class(name: &str) -> (MethodClass, bool) {
         "hello"
         | "ping"
         | "get_config"
+        | "control_status"
+        | "semantic_regions"
         | "get_text"
         | "find_text"
         | "screenshot"
@@ -218,7 +226,9 @@ fn method_class(name: &str) -> (MethodClass, bool) {
         | "transcript"
         | "subscribe"
         | "unsubscribe" => (MethodClass::Observe, false),
-        "typing" | "key" | "paste" | "mouse" | "drop_file" => (MethodClass::Input, true),
+        "grant_control" | "revoke_control" => (MethodClass::Lifecycle, true),
+        "publish_regions" => (MethodClass::Window, true),
+        "act" | "typing" | "key" | "paste" | "mouse" | "drop_file" => (MethodClass::Input, true),
         "create_window" | "resize" | "set_geometry" | "set_geometry_batch" | "set_visible"
         | "set_level" => (MethodClass::Window, true),
         "config" => (MethodClass::Config, true),
@@ -277,13 +287,24 @@ pub const EVENT_KINDS: &[&str] = &[
 ];
 
 /// Request envelope for one newline-delimited JSON frame.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 pub struct RequestEnvelope {
     pub version: u16,
     pub id: u64,
     pub method: String,
     #[serde(default)]
     pub params: Value,
+}
+
+// The handshake can carry a control credential. Other requests can carry terminal input.
+impl fmt::Debug for RequestEnvelope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RequestEnvelope")
+            .field("version", &self.version)
+            .field("id", &self.id)
+            .field("method", &self.method)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Structured stable IPC error.
@@ -398,6 +419,7 @@ struct ConnectionInner {
     in_flight: Mutex<HashSet<u64>>,
     alive: AtomicBool,
     shutdown: Mutex<Option<LocalStream>>,
+    authority: std::sync::OnceLock<Option<crate::event::control::Binding>>,
 }
 
 impl fmt::Debug for IpcConnection {
@@ -410,6 +432,18 @@ impl IpcConnection {
     /// Return the identifier assigned to this object.
     pub fn id(&self) -> u64 {
         self.inner.id
+    }
+
+    pub(crate) fn bind_control(&self, binding: Option<crate::event::control::Binding>) {
+        let _ = self.inner.authority.set(binding);
+    }
+
+    pub(crate) fn bound_control(&self) -> Option<Option<&crate::event::control::Binding>> {
+        self.inner.authority.get().map(Option::as_ref)
+    }
+
+    pub(crate) fn may_deliver_capture(&self) -> bool {
+        self.bound_control().is_none_or(|scope| scope.is_some_and(|binding| binding.active()))
     }
 
     /// Whether this connection still accepts replies and events.
@@ -664,6 +698,7 @@ fn spawn_connection(
         output,
         in_flight: Mutex::new(HashSet::new()),
         alive: AtomicBool::new(true),
+        authority: Default::default(),
         shutdown: Mutex::new(Some(shutdown)),
     });
     let writer_inner = Arc::downgrade(&inner);
@@ -894,6 +929,7 @@ pub(crate) fn hello_result(
         "event_kinds": EVENT_KINDS,
         "error_codes": [
             "unsupported_version", "invalid_request", "invalid_params",
+            "stale_target", "stale_state", "stale_action", "idempotency_conflict", "action_pending",
             "duplicate_request_id", "limit_exceeded", "window_not_found",
             "no_focused_window", "unsupported", "timeout", "sequence_gap", "pty_closed",
             "resize_mismatch", "focus_denied", "regex_invalid", "subscription_overflow", "exec_failed",
@@ -990,7 +1026,14 @@ fn read_plan(options: &IpcRunPlan) -> io::Result<IpcAutomationPlan> {
                 return Err(IoError::new(ErrorKind::InvalidInput, "automation plan exceeds 1 MiB"));
             }
             let plan: IpcAutomationPlan = serde_json::from_slice(&bytes).map_err(|error| {
-                IoError::new(ErrorKind::InvalidInput, format!("invalid plan JSON: {error}"))
+                IoError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "invalid plan JSON at line {}, column {}",
+                        error.line(),
+                        error.column()
+                    ),
+                )
             })?;
             if !plan.include.is_empty() {
                 return Err(IoError::new(
@@ -1048,7 +1091,10 @@ fn load_plan_file_inner(
         return Err(IoError::new(ErrorKind::InvalidInput, "automation plan exceeds 1 MiB"));
     }
     let mut plan: IpcAutomationPlan = serde_json::from_slice(&bytes).map_err(|error| {
-        IoError::new(ErrorKind::InvalidInput, format!("invalid plan JSON: {error}"))
+        IoError::new(
+            ErrorKind::InvalidInput,
+            format!("invalid plan JSON at line {}, column {}", error.line(), error.column()),
+        )
     })?;
     if plan.vars.len() > MAX_PLAN_VARS {
         return Err(IoError::new(
@@ -1561,23 +1607,6 @@ fn redact_secret_text(text: &str, secrets: &[String]) -> String {
     redacted
 }
 
-/// Replace every secret value inside a reported JSON document.
-fn redact_plan_value(value: &mut Value, secrets: &[String]) {
-    if secrets.is_empty() {
-        return;
-    }
-    match value {
-        Value::String(text) => *text = redact_secret_text(text, secrets),
-        Value::Array(values) => {
-            values.iter_mut().for_each(|value| redact_plan_value(value, secrets))
-        },
-        Value::Object(map) => {
-            map.values_mut().for_each(|value| redact_plan_value(value, secrets));
-        },
-        _ => {},
-    }
-}
-
 /// Bound failure excerpts so a fullscreen of unexpected output cannot flood the report.
 fn truncate_excerpt(text: &str) -> String {
     if text.chars().count() <= MAX_REPORT_EXCERPT_CHARS {
@@ -1665,14 +1694,45 @@ fn run_plan(
         Ok(plan) => plan,
         Err(error) => return (Err(error), Vec::new()),
     };
+    if options.include_failure_content && !plan.secrets.is_empty() {
+        return (
+            Err(IoError::new(
+                ErrorKind::InvalidInput,
+                "content-bearing failure dumps are unavailable for plans that declare secrets",
+            )),
+            Vec::new(),
+        );
+    }
+    let protected = !plan.secrets.is_empty();
+    let plan_error = |error: io::Error| {
+        if protected {
+            IoError::new(error.kind(), "invalid protected plan or variable bindings")
+        } else {
+            error
+        }
+    };
     let sets = match parse_plan_set(&options.set) {
         Ok(sets) => sets,
-        Err(error) => return (Err(error), Vec::new()),
+        Err(error) => return (Err(plan_error(error)), Vec::new()),
     };
     let secrets = match apply_plan_bindings(&mut plan, &sets) {
         Ok(secrets) => secrets,
-        Err(error) => return (Err(error), Vec::new()),
+        Err(error) => return (Err(plan_error(error)), Vec::new()),
     };
+    if !plan.secrets.is_empty()
+        && plan.steps.iter().any(|step| {
+            step.method == "screenshot"
+                || step.verify.as_ref().is_some_and(|verify| verify.screenshot)
+        })
+    {
+        return (
+            Err(IoError::new(
+                ErrorKind::InvalidInput,
+                "screenshots are unavailable for plans that declare secrets",
+            )),
+            Vec::new(),
+        );
+    }
     let file_report = match report_destination(options.report, &options.output, options.dry_run) {
         Ok(destination) => destination,
         Err(error) => return (Err(error), Vec::new()),
@@ -1688,7 +1748,7 @@ fn run_plan(
     let methods =
         capabilities.iter().map(|capability| capability.name.clone()).collect::<HashSet<_>>();
     if let Err(error) = validate_plan(&plan, &methods) {
-        return (Err(error), Vec::new());
+        return (Err(plan_error(error)), Vec::new());
     }
     let classes = capabilities
         .iter()
@@ -1703,6 +1763,7 @@ fn run_plan(
             .unwrap_or("vivido-plan")
             .to_owned()
     });
+    let suite = redact_secret_text(&suite, &secrets);
     let mut output = io::stdout().lock();
     if let Err(error) = write_plan_event(
         &mut output,
@@ -1870,7 +1931,10 @@ fn run_plan(
             Ok(mut result) => {
                 // Action results echo terminal text, which replays anything the step typed:
                 // mask secrets before the result reaches NDJSON.
-                redact_plan_value(&mut result, &secrets);
+                if !plan.secrets.is_empty() {
+                    // A split grid or encoded transcript cannot be safely scrubbed as strings.
+                    result = json!({"redacted":true});
+                }
                 if let Err(error) = write_plan_event(
                     &mut output,
                     json!({"type":"step","id":step.id,"method":step.method,"class":capability.class,"mutating":capability.mutating,"status":"ok","result":result}),
@@ -1883,7 +1947,11 @@ fn run_plan(
                 failures = failures.saturating_add(1);
                 // Assertion messages quote the expected plan text and the observed terminal
                 // text; either can carry a secret, so mask before reporting or recording.
-                let message = redact_secret_text(&error.to_string(), &secrets);
+                let message = if plan.secrets.is_empty() {
+                    truncate_excerpt(&error.to_string())
+                } else {
+                    "protected step failed; terminal content withheld".to_owned()
+                };
                 if let Err(error) = write_plan_event(
                     &mut output,
                     json!({"type":"step","id":step.id,"method":step.method,"status":"error","error":message}),
@@ -1908,8 +1976,7 @@ fn run_plan(
                                 &step.id,
                                 &step.method,
                                 window,
-                                &message,
-                                &secrets,
+                                options.include_failure_content,
                             );
                             if !files.is_empty()
                                 && let Err(error) = write_plan_event(
@@ -2227,8 +2294,9 @@ fn write_sarif_report(
 pub fn run_test(options: &IpcTest) -> io::Result<()> {
     report_destination(options.report, &options.output, false)?;
     let name = test_session_name(options.session.as_deref())?;
-    let socket = spawn_test_session(&name, options.headless_size, &options.shell)?;
-    eprintln!("vivido test: session {name:?} serving on {}", socket.display());
+    let socket =
+        spawn_test_session(&name, options.headless_size, &options.shell, options.deterministic)?;
+    eprintln!("vivido test: session {name:?} is starting");
     await_test_session(&name)?;
     let plan = IpcRunPlan {
         file: options.file.clone(),
@@ -2238,6 +2306,7 @@ pub fn run_test(options: &IpcTest) -> io::Result<()> {
         output: options.output.clone(),
         set: options.set.clone(),
         on_failure_dump: options.on_failure_dump.clone(),
+        include_failure_content: options.include_failure_content,
     };
     let (outcome, records) = run_plan(None, Some(&name), &plan);
     if let Some(failed) =
@@ -2294,12 +2363,37 @@ fn spawn_test_session(
     name: &str,
     size: crate::cli::HeadlessSize,
     shell: &[String],
+    deterministic: bool,
 ) -> io::Result<PathBuf> {
     let exe = std::env::current_exe().map_err(|error| {
         IoError::new(ErrorKind::NotFound, format!("cannot locate the vivido binary: {error}"))
     })?;
     let mut command = std::process::Command::new(exe);
     command.args(["--headless", "--session", name, "--headless-size", &size.as_arg()]);
+    // This config lives until the detached child has loaded it and announced readiness.
+    let mut profile = None;
+    if deterministic {
+        let mut config = tempfile::Builder::new().suffix(".toml").tempfile()?;
+        let font = if cfg!(target_os = "macos") {
+            "Menlo"
+        } else if cfg!(windows) {
+            "Consolas"
+        } else {
+            "DejaVu Sans Mono"
+        };
+        write!(
+            config,
+            "[general]\nlive_config_reload = false\n[font]\nsize = 12.0\nnormal.family = {font:?}\n[env]\nLC_ALL = 'C'\nLANG = 'C'\nTZ = 'UTC'\nTERM = 'xterm-256color'\nCOLORTERM = 'truecolor'\n"
+        )?;
+        command.arg("--config-file").arg(config.path());
+        command
+            .env("LC_ALL", "C")
+            .env("LANG", "C")
+            .env("TZ", "UTC")
+            .env("TERM", "xterm-256color")
+            .env("COLORTERM", "truecolor");
+        profile = Some(config);
+    }
     if !shell.is_empty() {
         command.arg("-e").args(shell);
     }
@@ -2308,6 +2402,7 @@ fn spawn_test_session(
     let output = command.output().map_err(|error| {
         IoError::new(ErrorKind::NotFound, format!("failed to spawn headless session: {error}"))
     })?;
+    drop(profile);
     if !output.status.success() {
         return Err(IoError::other(format!(
             "headless session {name:?} failed to start: {}",
@@ -2361,170 +2456,115 @@ fn test_artifacts_dir(options: &IpcTest) -> PathBuf {
     options.artifacts_dir.clone().unwrap_or_else(|| PathBuf::from("vivido-test-artifacts"))
 }
 
-/// Capture failure evidence for the first failed step: grid text plus screenshot metadata.
+/// Capture content-free failure metadata for the first failed step.
 ///
 /// Captures are best-effort: a capture that fails warns on stderr and never masks the plan
 /// error it was documenting.
 fn capture_test_failure(socket: &Path, session: &str, failed: &PlanStepRecord, dir: PathBuf) {
-    let window = failed_window(socket, failed);
-    let Some(window) = window else {
-        eprintln!(
-            "vivido test: step {:?} failed but the session has no window to capture",
-            failed.id
-        );
-        return;
-    };
-    if let Err(error) = fs::create_dir_all(&dir) {
-        eprintln!("vivido test: cannot create artifacts dir {}: {error}", dir.display());
-        return;
-    }
-    let request = |message: SocketMessage| {
-        request_once(Some(socket.to_owned()), None, &message).map(|(_, result)| result)
-    };
-    match request(SocketMessage::GetText(IpcGetText { window_id: Some(window), rows: Some(1000) }))
-        .map(|reply| reply.get("text").and_then(Value::as_str).unwrap_or_default().to_owned())
-    {
-        Ok(text) => {
-            let path = dir.join(format!("{}.grid.txt", failed.id));
-            if let Err(error) = fs::write(&path, text) {
-                eprintln!("vivido test: cannot write {}: {error}", path.display());
-            } else {
-                eprintln!("vivido test: grid dump for {:?} in {}", failed.id, path.display());
-            }
+    let Some(window) = failed_window(socket, failed) else { return };
+    match AutomationClient::connect(Some(socket.to_owned()), Some(session)) {
+        Ok(mut client) => {
+            write_failure_dump(&mut client, &dir, &failed.id, &failed.method, window, false);
         },
-        Err(error) => eprintln!("vivido test: grid capture for {:?} failed: {error}", failed.id),
-    }
-    match request(SocketMessage::Screenshot(IpcScreenshot { window_id: Some(window), json: true }))
-    {
-        Ok(reply) => {
-            let path = dir.join(format!("{}.screenshot.json", failed.id));
-            let document =
-                serde_json::to_string_pretty(&reply).unwrap_or_else(|_| reply.to_string());
-            if let Err(error) = fs::write(&path, document) {
-                eprintln!("vivido test: cannot write {}: {error}", path.display());
-            } else {
-                eprintln!(
-                    "vivido test: screenshot metadata for {:?} in {} (session {session:?})",
-                    failed.id,
-                    path.display()
-                );
-            }
-        },
-        Err(error) => {
-            eprintln!("vivido test: screenshot capture for {:?} failed: {error}", failed.id);
-        },
+        Err(error) => eprintln!("vivido test: cannot connect for failure metadata: {error}"),
     }
 }
 
-/// Replace secret byte strings with `***` in raw dumps.
-fn sanitize_bytes(bytes: Vec<u8>, secrets: &[String]) -> Vec<u8> {
-    if secrets.is_empty() {
-        return bytes;
-    }
-    let mut bytes = bytes;
-    for secret in secrets {
-        if secret.is_empty() {
-            continue;
-        }
-        let needle = secret.as_bytes();
-        let mut sanitized = Vec::with_capacity(bytes.len());
-        let mut rest = bytes.as_slice();
-        while let Some(at) = rest.windows(needle.len()).position(|window| window == needle) {
-            sanitized.extend_from_slice(&rest[..at]);
-            sanitized.extend_from_slice(PLAN_SECRET_MASK.as_bytes());
-            rest = &rest[at + needle.len()..];
-        }
-        sanitized.extend_from_slice(rest);
-        bytes = sanitized;
-    }
-    bytes
-}
-
-/// Write the `--on-failure-dump` bundle for one failed step: frame PNG, redacted grid JSON,
-/// sanitized raw transcript, presenter trace, and metadata.
-///
-/// Best-effort throughout: every failure warns on stderr and the bundle keeps what it got,
-/// never masking the plan error it documents. Returns the file names actually written.
+/// Capture content-free, bounded metadata by default. Raw terminal artifacts require a
+/// separate opt-in and a plan with no declared secrets.
 fn write_failure_dump(
     client: &mut AutomationClient,
     dir: &Path,
     step_id: &str,
     method: &str,
     window_id: u64,
-    message: &str,
-    secrets: &[String],
+    include_content: bool,
 ) -> Vec<String> {
-    let mut written = Vec::new();
-    if let Err(error) = fs::create_dir_all(dir) {
-        eprintln!("run-plan: cannot create failure dump dir {}: {error}", dir.display());
-        return written;
+    let mut files = Vec::new();
+    if fs::create_dir_all(dir).is_err() {
+        return files;
     }
-    let path = |name: &str| dir.join(format!("{step_id}.{name}"));
-    let mut write_file = |name: &str, bytes: &[u8]| match fs::write(path(name), bytes) {
-        Ok(()) => written.push(format!("{step_id}.{name}")),
-        Err(error) => {
-            eprintln!("run-plan: cannot write failure dump {}: {error}", path(name).display());
-        },
+    let mut write = |suffix: &str, data: io::Result<Vec<u8>>| {
+        let name = format!("{step_id}.{suffix}");
+        let saved = data.and_then(|data| {
+            if data.len() > MAX_REPLY_FRAME_BYTES {
+                return Err(IoError::new(ErrorKind::InvalidData, "artifact exceeds size limit"));
+            }
+            let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+            tmp.write_all(&data)?;
+            tmp.persist(dir.join(&name))?;
+            Ok(())
+        });
+        if saved.is_ok() {
+            files.push(name);
+        } else {
+            eprintln!("run-plan: failure artifact {suffix} unavailable");
+        }
     };
-    // Step IDs are restricted to ASCII alphanumerics, `_`, and `-`, so the file names are safe.
-    match client.request("screenshot", json!({"window_id": window_id})) {
-        Ok(reply) => match reply.get("path").and_then(Value::as_str) {
-            Some(tmp) => match fs::read(tmp) {
-                Ok(bytes) => {
-                    write_file("frame.png", &bytes);
-                    let _ = fs::remove_file(tmp);
-                },
-                Err(error) => eprintln!("run-plan: cannot read screenshot {tmp}: {error}"),
-            },
-            None => eprintln!("run-plan: screenshot reply is missing its path"),
-        },
-        Err(error) => eprintln!("run-plan: failure dump screenshot failed: {error}"),
-    }
-    match client.request("get_grid", json!({"window_id": window_id})) {
-        Ok(mut grid) => {
-            redact_plan_value(&mut grid, secrets);
-            write_file(
-                "grid.json",
-                &serde_json::to_vec_pretty(&grid).unwrap_or_else(|_| grid.to_string().into_bytes()),
-            );
-        },
-        Err(error) => eprintln!("run-plan: failure dump grid failed: {error}"),
-    }
-    match client.request(
-        "transcript",
-        json!({"max_bytes": 1_048_576, "raw": true, "target": {"window_id": window_id}}),
-    ) {
-        Ok(reply) => match reply.get("data").and_then(Value::as_str) {
-            Some(encoded) => {
-                use base64::engine::Engine as _;
-                match base64::engine::general_purpose::STANDARD.decode(encoded) {
-                    Ok(bytes) => write_file("transcript.bin", &sanitize_bytes(bytes, secrets)),
-                    Err(error) => eprintln!("run-plan: transcript dump is not base64: {error}"),
-                }
-            },
-            None => eprintln!("run-plan: transcript reply is missing bounded data"),
-        },
-        Err(error) => eprintln!("run-plan: failure dump transcript failed: {error}"),
-    }
-    match client.request("vivid_trace", json!({"window_id": window_id, "tail": true, "limit": 128}))
-    {
-        Ok(trace) => write_file(
-            "presenter_trace.json",
-            &serde_json::to_vec_pretty(&trace).unwrap_or_else(|_| trace.to_string().into_bytes()),
-        ),
-        Err(error) => eprintln!("run-plan: presenter trace unavailable for failure dump: {error}"),
-    }
-    write_file(
+    let target = json!({"window_id":window_id});
+    write(
         "metadata.json",
-        &serde_json::to_vec_pretty(&json!({
-            "window_id": window_id,
-            "step_id": step_id,
-            "method": method,
-            "error": message,
-        }))
-        .unwrap_or_default(),
+        client.request("inspect", target.clone()).and_then(|view| {
+            let numeric = |pointer| view.pointer(pointer).and_then(Value::as_u64);
+            serde_json::to_vec(&json!({
+                "schema_version":1, "step":step_id, "method":method, "window_id":window_id,
+                "columns":numeric("/window/grid/columns"), "rows":numeric("/window/grid/rows"),
+                "screen_sequence":numeric("/window/sequences/screen"),
+                "frame_sequence":numeric("/window/sequences/frame"),
+                "output_sequence":numeric("/window/sequences/output"),
+            }))
+            .map_err(IoError::other)
+        }),
     );
-    written
+    if include_content {
+        write(
+            "frame.png",
+            client.request("screenshot", target.clone()).and_then(|reply| {
+                let path =
+                    reply["path"].as_str().ok_or_else(|| IoError::other("missing screenshot"))?;
+                let mut bytes = Vec::new();
+                let result = fs::File::open(path).and_then(|file| {
+                    file.take((MAX_REPLY_FRAME_BYTES + 1) as u64).read_to_end(&mut bytes)
+                });
+                let _ = fs::remove_file(path);
+                result.map(|_| bytes)
+            }),
+        );
+        write(
+            "grid.json",
+            client
+                .request("get_grid", json!({"target":target}))
+                .and_then(|grid| serde_json::to_vec(&grid).map_err(IoError::other)),
+        );
+        write(
+            "transcript.bin",
+            client
+                .request(
+                    "transcript",
+                    json!({
+                        "max_bytes":65536,"raw":true,"target":{"window_id":window_id}
+                    }),
+                )
+                .and_then(|reply| {
+                    let data = reply["data"]
+                        .as_str()
+                        .ok_or_else(|| IoError::other("missing transcript"))?;
+                    base64::engine::general_purpose::STANDARD.decode(data).map_err(IoError::other)
+                }),
+        );
+        write(
+            "presenter_trace.json",
+            client
+                .request(
+                    "vivid_trace",
+                    json!({
+                        "window_id":window_id,"tail":true,"limit":128
+                    }),
+                )
+                .and_then(|trace| serde_json::to_vec(&trace).map_err(IoError::other)),
+        );
+    }
+    files
 }
 
 /// Window to capture: the failed assertion's window, else the session's first window.
@@ -2589,6 +2629,68 @@ fn run_capture(
 ///
 /// Returns an I/O error if endpoint discovery, connection, request encoding, or response handling fails.
 pub fn send_message(options: MessageOptions) -> io::Result<()> {
+    if let SocketMessage::GrantControl { file, output } = &options.message {
+        use sha2::{Digest as _, Sha256};
+        let mut spec = read_request_json(file.as_deref())?;
+        let obj = spec.as_object_mut().ok_or_else(|| IoError::other("invalid control grant"))?;
+        let window = obj
+            .get("window_id")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| IoError::other("window_id required"))?;
+        let incarnation = obj
+            .get("incarnation")
+            .and_then(Value::as_str)
+            .ok_or_else(|| IoError::other("incarnation required"))?
+            .to_owned();
+        let mut secret = zeroize::Zeroizing::new([0u8; 32]);
+        getrandom::fill(secret.as_mut()).map_err(IoError::other)?;
+        obj.insert("verifier".into(), json!(<[u8; 32]>::from(Sha256::digest(&secret[..]))));
+        let parent =
+            output.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let mut credential = tempfile::NamedTempFile::new_in(parent)?;
+        let mut client = AutomationClient::connect(options.socket, options.target.as_deref())?;
+        let receipt = client.request("grant_control", spec)?;
+        let id = receipt["id"].as_u64().ok_or_else(|| IoError::other("missing lease ID"))?;
+        let saved = write_json_to(
+            credential.as_file_mut(),
+            &json!({
+                "window_id":window, "incarnation":incarnation, "id":id, "secret":*secret
+            }),
+        )
+        .and_then(|()| credential.persist_noclobber(output).map(|_| ()).map_err(Into::into));
+        if let Err(error) = saved {
+            let _ = client.request(
+                "revoke_control",
+                json!({"window_id":window,"incarnation":incarnation,"id":id}),
+            );
+            return Err(error);
+        }
+        return write_json(&receipt);
+    }
+    if let SocketMessage::ScopedControl { lease, file } = &options.message {
+        let control = read_request_json(Some(lease))?;
+        let request = read_request_json(file.as_deref())?;
+        let method =
+            request["method"].as_str().ok_or_else(|| IoError::other("missing scoped method"))?;
+        validate_method_name(method)?;
+        let mut stream = find_socket(options.socket, options.target.as_deref())?;
+        stream.set_nonblocking(false)?;
+        let mut reader = BufReader::new(stream.try_clone()?);
+        send_client_request(&mut stream, 1, "hello", json!({"control":control}))?;
+        let hello = read_client_response(&mut reader, 1)?;
+        if hello.get("control").and_then(|bound| bound["id"].as_u64()).is_none()
+            || hello["control"]["id"] != control["id"]
+            || hello["control"]["window_id"] != control["window_id"]
+            || hello["control"]["incarnation"] != control["incarnation"]
+        {
+            return Err(IoError::new(
+                ErrorKind::PermissionDenied,
+                "server did not confirm scoped control",
+            ));
+        }
+        send_client_request(&mut stream, 2, method, request["params"].clone())?;
+        return write_json(&read_client_response(&mut reader, 2)?);
+    }
     if let SocketMessage::RunPlan(params) = &options.message {
         let (outcome, _) = run_plan(options.socket, options.target.as_deref(), params);
         return outcome;
@@ -2817,6 +2919,20 @@ fn read_client_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<Vec<u8>>> 
     }
 }
 
+fn read_request_json(path: Option<&Path>) -> io::Result<Value> {
+    let reader: Box<dyn Read> = match path {
+        Some(path) => Box::new(fs::File::open(path)?),
+        None => Box::new(io::stdin()),
+    };
+    let mut data = Vec::new();
+    reader.take((MAX_REQUEST_FRAME_BYTES + 1) as u64).read_to_end(&mut data)?;
+    if data.len() > MAX_REQUEST_FRAME_BYTES {
+        return Err(IoError::new(ErrorKind::InvalidInput, "request JSON exceeds 1 MiB"));
+    }
+    serde_json::from_slice(&data)
+        .map_err(|_| IoError::new(ErrorKind::InvalidInput, "invalid request JSON"))
+}
+
 fn message_request(message: &SocketMessage) -> io::Result<(&'static str, Value)> {
     match message {
         SocketMessage::CreateWindow(params) => Ok(("create_window", serialize_params(params)?)),
@@ -2830,6 +2946,19 @@ fn message_request(message: &SocketMessage) -> io::Result<(&'static str, Value)>
         SocketMessage::Config(params) => Ok(("config", serialize_params(params)?)),
         SocketMessage::GetConfig(params) => Ok(("get_config", serialize_params(params)?)),
         SocketMessage::Typing(params) => Ok(("typing", serialize_params(params)?)),
+        SocketMessage::SemanticRegions(target) => {
+            Ok(("semantic_regions", serialize_params(target)?))
+        },
+        SocketMessage::Act { file } => Ok(("act", read_request_json(file.as_deref())?)),
+        SocketMessage::PublishRegions { file } => {
+            Ok(("publish_regions", read_request_json(file.as_deref())?))
+        },
+        SocketMessage::RevokeControl { file } => {
+            Ok(("revoke_control", read_request_json(file.as_deref())?))
+        },
+        SocketMessage::GrantControl { .. } | SocketMessage::ScopedControl { .. } => {
+            Err(IoError::new(ErrorKind::Unsupported, "client-side control operation"))
+        },
         SocketMessage::GetText(params) => Ok(("get_text", serialize_params(params)?)),
         SocketMessage::FindText(params) => Ok(("find_text", serialize_params(params)?)),
         SocketMessage::Exec(params) => Ok(("exec", serialize_params(params)?)),
@@ -3127,6 +3256,12 @@ fn write_cli_result(message: &SocketMessage, result: &Value) -> io::Result<()> {
         | SocketMessage::RestartTerminal(_)
         | SocketMessage::CloseWindow(_)
         | SocketMessage::ListWindows
+        | SocketMessage::Act { .. }
+        | SocketMessage::GrantControl { .. }
+        | SocketMessage::RevokeControl { .. }
+        | SocketMessage::ScopedControl { .. }
+        | SocketMessage::SemanticRegions(_)
+        | SocketMessage::PublishRegions { .. }
         | SocketMessage::Inspect(_)
         | SocketMessage::Diagnose(_)
         | SocketMessage::Vivid { .. }
@@ -3349,6 +3484,7 @@ pub(crate) fn test_connection() -> (IpcConnection, mpsc::Receiver<OutputFrame>) 
             output,
             in_flight: Mutex::new(HashSet::new()),
             alive: AtomicBool::new(true),
+            authority: Default::default(),
             shutdown: Mutex::new(None),
         }),
     };
@@ -3787,23 +3923,7 @@ mod tests {
         ordered.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
         assert_eq!(ordered, ["s3cret-long", "s3cret"]);
 
-        let mut value = json!({
-            "action": {"text": "pass=s3cret-long!"},
-            "nested": ["s3cret", 42, {"deep": "s3cret"}],
-        });
-        redact_plan_value(&mut value, &ordered);
-        assert_eq!(
-            value,
-            json!({
-                "action": {"text": "pass=***!"},
-                "nested": ["***", 42, {"deep": "***"}],
-            })
-        );
-
-        assert_eq!(sanitize_bytes(b"pass=s3cret!".to_vec(), &ordered), b"pass=***!".to_vec());
-        assert_eq!(sanitize_bytes(b"plain".to_vec(), &[]), b"plain".to_vec());
-        assert_eq!(sanitize_bytes(b"abc".to_vec(), &[String::new()]), b"abc".to_vec());
-
+        assert_eq!(redact_secret_text("pass=s3cret-long!", &ordered), "pass=***!");
         assert_eq!(redact_secret_text("nothing to hide", &ordered), "nothing to hide");
         // Empty values never mask: masking "" would wedge *** between every character.
         assert_eq!(redact_secret_text("abc", &[String::new()]), "abc");
@@ -4312,6 +4432,7 @@ mod tests {
                 output: tx,
                 in_flight: Mutex::new(HashSet::new()),
                 alive: AtomicBool::new(true),
+                authority: Default::default(),
                 shutdown: Mutex::new(None),
             }),
         };
@@ -4333,6 +4454,7 @@ mod tests {
                 output: tx,
                 in_flight: Mutex::new(HashSet::new()),
                 alive: AtomicBool::new(true),
+                authority: Default::default(),
                 shutdown: Mutex::new(None),
             }),
         };

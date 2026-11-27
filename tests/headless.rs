@@ -919,8 +919,12 @@ fn test_runner_executes_a_plan_and_tears_down() {
     failed.args(["--", "powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive"]);
     let output = failed.output().expect("run failing vivido test");
     assert!(!output.status.success(), "a failing plan must fail `vivido test`");
-    assert!(artifacts.join("miss.grid.txt").is_file(), "no grid capture");
-    assert!(artifacts.join("miss.screenshot.json").is_file(), "no screenshot capture");
+    let forensic = fs::read_to_string(artifacts.join("miss.metadata.json")).unwrap();
+    let metadata: serde_json::Value = serde_json::from_str(&forensic).unwrap();
+    assert_eq!(metadata["window_id"], 1);
+    assert!(metadata["screen_sequence"].is_number());
+    assert!(forensic.len() < 1024);
+    assert_eq!(fs::read_dir(&artifacts).unwrap().count(), 1);
     let xml = fs::read_to_string(&failing_report).unwrap();
     assert!(xml.contains(r#"tests="1" failures="1""#), "{xml}");
 
@@ -1566,4 +1570,500 @@ exec cat > "$CAPTURE""#;
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "real PTY and offscreen GPU"]
+fn guarded_batches_survive_retries_timeouts_and_target_reuse() {
+    use serde_json::{Value, json};
+    let cmd = [
+        "sh",
+        "-c",
+        "stty -echo; echo ready; n=0; while IFS= read -r x; do n=$((n+1)); echo read-$n; done",
+    ];
+    let session = Session::start("act-retries", &cmd.map(str::to_owned));
+    session.msg(&["wait", "text", "ready", "-w", "1"]);
+    let request_file = session.runtime.join("act.json");
+    let invoke = |params: &Value| {
+        fs::write(&request_file, serde_json::to_vec(params).unwrap()).unwrap();
+        session.try_msg(&["act", "--file", request_file.to_str().unwrap()])
+    };
+    let inspect = || serde_json::from_str::<Value>(&session.msg(&["inspect", "-w", "1"])).unwrap();
+    let seed = inspect();
+    let incarnation = &seed["window"]["act_incarnation"];
+    let mut act = json!({
+        "window_id":1, "incarnation":incarnation, "idempotency_key":1,
+        "expected_screen":seed["window"]["sequences"]["screen"],
+        "actions":[{"typing":"private-sentinel"},{"key":{"key":"Enter"}}],
+        "wait":{"text":"read-1"}, "timeout":5000,
+    });
+    let refusal = |output: Output, code: &str| {
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(error.contains(code), "{error}");
+        assert!(!error.contains("private-sentinel"));
+    };
+    let mut stale = act.clone();
+    stale["expected_screen"] = json!(u64::MAX);
+    refusal(invoke(&stale), "stale_state");
+    let mut invalid = act.clone();
+    invalid["actions"][1] = json!({"key":{"key":"invalid-key"}});
+    refusal(invoke(&invalid), "invalid_params");
+    invalid["actions"] = json!(vec![json!({"typing":"x"}); 33]);
+    refusal(invoke(&invalid), "limit_exceeded");
+    invalid["actions"] = json!([{"typing":"x".repeat(65_537)}]);
+    refusal(invoke(&invalid), "limit_exceeded");
+    let receipt = invoke(&act);
+    assert!(receipt.status.success(), "{}", String::from_utf8_lossy(&receipt.stderr));
+    let replay = invoke(&act);
+    assert_eq!(replay.stdout, receipt.stdout);
+    let result: Value = serde_json::from_slice(&receipt.stdout).unwrap();
+    assert_eq!(result["written_bytes"], 17);
+    assert_eq!(result["pty_write_completed"], true);
+    assert!(!String::from_utf8_lossy(&receipt.stdout).contains("private-sentinel"));
+    let mut conflict = act.clone();
+    conflict["actions"][0] = json!({"typing":"changed"});
+    refusal(invoke(&conflict), "idempotency_conflict");
+
+    let first = act.clone();
+    act["expected_screen"] = inspect()["window"]["sequences"]["screen"].clone();
+    act["idempotency_key"] = json!(2);
+    act["wait"] = json!({"text":"never-matches"});
+    act["timeout"] = json!(250);
+    refusal(invoke(&act), "timeout");
+    refusal(invoke(&act), "timeout");
+    refusal(invoke(&first), "stale_action");
+    let text = session.msg(&["get-text", "-w", "1"]);
+    assert!(text.contains("read-2") && !text.contains("read-3"));
+
+    // Lose the accepting connection while its wait is outstanding. The second connection can
+    // observe pending status, then recover the receipt without sending the third line twice.
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::os::unix::net::UnixStream;
+    act["idempotency_key"] = json!(3);
+    act["expected_screen"] = inspect()["window"]["sequences"]["screen"].clone();
+    act["wait"] = json!({"text":"read-4"});
+    act["timeout"] = json!(5000);
+    {
+        let mut socket = UnixStream::connect(&session.socket).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        writeln!(socket, "{}", json!({"version":2,"id":1,"method":"hello","params":{}})).unwrap();
+        BufReader::new(socket.try_clone().unwrap()).read_line(&mut String::new()).unwrap();
+        writeln!(socket, "{}", json!({"version":2,"id":2,"method":"act","params":act})).unwrap();
+    }
+    session.msg(&["wait", "text", "read-3", "-w", "1"]);
+    refusal(invoke(&act), "action_pending");
+    session.msg(&["typing", "unblock\n", "-w", "1"]);
+    session.msg(&["wait", "text", "read-4", "-w", "1"]);
+    let replay_after_drop = invoke(&act);
+    assert!(
+        replay_after_drop.status.success(),
+        "{}",
+        String::from_utf8_lossy(&replay_after_drop.stderr)
+    );
+    assert!(!session.msg(&["get-text", "-w", "1"]).contains("read-5"));
+
+    session.msg(&["create-window", "-w", "12", "-e", "sleep", "60"]);
+    let old = serde_json::from_str::<Value>(&session.msg(&["inspect", "-w", "12"])).unwrap();
+    session.msg(&["close-window", "-w", "12", "--force"]);
+    let deadline = Instant::now() + READY_TIMEOUT;
+    while session.try_msg(&["inspect", "-w", "12"]).status.success() {
+        assert!(Instant::now() < deadline, "old target failed to close");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    session.msg(&["create-window", "-w", "12", "-e", "sleep", "60"]);
+    act["window_id"] = json!(12);
+    act["incarnation"] = old["window"]["act_incarnation"].clone();
+    refusal(invoke(&act), "stale_target");
+    assert_eq!(inspect()["window"]["last_act_key"], 3);
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "real PTY and offscreen GPU"]
+fn regions_and_control_are_scoped_to_current_target() {
+    use serde_json::{Value, json};
+    let session = Session::start("control", &["cat".into()]);
+    session.msg(&["typing", "initial\n", "-w", "1"]);
+    session.msg(&["wait", "text", "initial", "-w", "1"]);
+    session.msg(&["create-window", "-w", "12", "-e", "sleep", "60"]);
+    let inspect: Value = serde_json::from_str(&session.msg(&["inspect", "-w", "1"])).unwrap();
+    let incarnation = &inspect["window"]["act_incarnation"];
+    let screen = &inspect["window"]["sequences"]["screen"];
+    let request = session.runtime.join("request.json");
+    let path = request.to_str().unwrap();
+    let store = |value: &Value| fs::write(&request, serde_json::to_vec(value).unwrap()).unwrap();
+    let ok = |output: Output| -> Value {
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let deny = |output: Output, code: &str| {
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(code),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let node = json!({"id":"confirm","role":"button","label":"Confirm changes",
+        "bounds":{"column":1,"row":2,"columns":3,"rows":1},"state":["enabled"],"actions":["press"]});
+    let mut publication =
+        json!({"window_id":1,"incarnation":incarnation,"expected_screen":screen,"regions":[node]});
+    store(&publication);
+    assert_eq!(ok(session.try_msg(&["publish-regions", "--file", path]))["count"], 1);
+    let mut oversize = publication.clone();
+    oversize["regions"] = json!(vec![node.clone(); 129]);
+    store(&oversize);
+    deny(session.try_msg(&["publish-regions", "--file", path]), "limit_exceeded");
+    publication["regions"][0]["bounds"]["column"] = json!(65535);
+    store(&publication);
+    deny(session.try_msg(&["publish-regions", "--file", path]), "invalid_params");
+    assert_eq!(ok(session.try_msg(&["semantic-regions", "-w", "1"]))["regions"][0], node);
+    assert_eq!(ok(session.try_msg(&["semantic-regions", "-w", "12"]))["regions"], json!([]));
+    deny(session.try_msg(&["semantic-regions", "-w", "99"]), "window_not_found");
+
+    let lease = session.runtime.join("control.json");
+    let lease_path = lease.to_str().unwrap();
+    let mut spec = json!({"window_id":1,"incarnation":incarnation,"source":"worker",
+        "scopes":["observe","input"],"ttl_ms":60_000});
+    store(&spec);
+    let granted = ok(session.try_msg(&["grant-control", "--file", path, "--output", lease_path]));
+    assert!(granted.get("secret").is_none() && granted.get("verifier").is_none());
+    use std::os::unix::fs::PermissionsExt as _;
+    assert_eq!(lease.metadata().unwrap().permissions().mode() & 0o077, 0);
+    let scoped = |method: &str, params: Value| {
+        store(&json!({"method":method,"params":params}));
+        session.try_msg(&["scoped-control", "--lease", lease_path, "--file", path])
+    };
+    for (method, params) in [
+        ("list_windows", json!({})),
+        ("reset_terminal", json!({"window_id":1})),
+        ("get_text", json!({"window_id":12})),
+        ("get_grid", json!({"window_id":1,"target":{"window_id":12}})),
+        ("subscribe", json!({"all":true})),
+        ("grant_control", json!({})),
+        ("exec", json!({"window_id":1})),
+    ] {
+        deny(scoped(method, params), "control_denied");
+    }
+    assert_eq!(ok(scoped("semantic_regions", json!({"window_id":1})))["regions"][0], node);
+    let act = json!({"window_id":1,"incarnation":incarnation,"idempotency_key":1,"expected_screen":screen,
+        "actions":[{"typing":"changed state\n"}],"wait":{"text":"changed state"},"timeout":5000});
+    assert_eq!(ok(scoped("act", act))["source"], "worker");
+    assert_eq!(ok(session.try_msg(&["semantic-regions", "-w", "1"]))["published"], false);
+    store(&publication);
+    deny(session.try_msg(&["publish-regions", "--file", path]), "stale_state");
+    let binding = json!({"window_id":1,"incarnation":incarnation,"id":granted["id"]});
+    store(&binding);
+    ok(session.try_msg(&["revoke-control", "--file", path]));
+    deny(session.try_msg(&["revoke-control", "--file", path]), "control_denied");
+    deny(scoped("control_status", json!({"window_id":1})), "control_denied");
+
+    // The wire handshake fixes the connection's authority even when the client pipelines
+    // another request after a rejected credential.
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::os::unix::net::UnixStream;
+    let mut socket = UnixStream::connect(&session.socket).unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let old_credential = serde_json::from_slice::<Value>(&fs::read(&lease).unwrap()).unwrap();
+    writeln!(
+        socket,
+        "{}",
+        json!({"version":2,"id":1,"method":"hello","params":{"control":old_credential}})
+    )
+    .unwrap();
+    writeln!(socket, "{}", json!({"version":2,"id":2,"method":"list_windows","params":{}}))
+        .unwrap();
+    let mut responses = BufReader::new(socket).lines();
+    for id in [1, 2] {
+        let reply: Value = serde_json::from_str(&responses.next().unwrap().unwrap()).unwrap();
+        assert_eq!(reply["id"], id);
+        assert_eq!(reply["error"]["code"], "control_denied");
+    }
+    let expired = session.runtime.join("expired.json");
+    spec["ttl_ms"] = json!(1);
+    store(&spec);
+    ok(session.try_msg(&["grant-control", "--file", path, "--output", expired.to_str().unwrap()]));
+    std::thread::sleep(Duration::from_millis(2));
+    store(&json!({"method":"control_status","params":{"window_id":1}}));
+    deny(
+        session.try_msg(&["scoped-control", "--lease", expired.to_str().unwrap(), "--file", path]),
+        "control_denied",
+    );
+    spec["ttl_ms"] = json!(60_000);
+    let restricted = session.runtime.join("sensitive.json");
+    spec["sensitive"] = json!(true);
+    store(&spec);
+    ok(session.try_msg(&[
+        "grant-control",
+        "--file",
+        path,
+        "--output",
+        restricted.to_str().unwrap(),
+    ]));
+    for method in ["get_text", "get_grid", "screenshot", "transcript", "semantic_regions", "act"] {
+        store(&json!({"method":method,"params":{"window_id":1,"target":{"window_id":1}}}));
+        deny(
+            session.try_msg(&[
+                "scoped-control",
+                "--lease",
+                restricted.to_str().unwrap(),
+                "--file",
+                path,
+            ]),
+            "control_denied",
+        );
+    }
+    store(&json!({"method":"control_status","params":{"window_id":1}}));
+    let status = ok(session.try_msg(&[
+        "scoped-control",
+        "--lease",
+        restricted.to_str().unwrap(),
+        "--file",
+        path,
+    ]));
+    assert_eq!(status["last_act_key"], 1);
+    assert!(status.get("text").is_none());
+    spec["ttl_ms"] = json!(0);
+    store(&spec);
+    deny(
+        session.try_msg(&["grant-control", "--file", path, "--output", lease_path]),
+        "invalid_params",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "real PTY and offscreen GPU"]
+fn replay_gaps_and_capture_preconditions_recover_current_observation() {
+    use serde_json::Value;
+    use std::io::{BufRead as _, BufReader};
+    use std::process::Stdio;
+    let session = Session::start(
+        "replay",
+        &[
+            "sh".into(),
+            "-c".into(),
+            "stty -echo; echo ready; i=0; while [ \"$i\" -lt 12 ] && IFS= read -r token; do dd if=/dev/zero bs=65536 count=8 2>/dev/null; i=$((i+1)); echo round-$i-done; done; echo retained-marker; sleep 60".into(),
+        ],
+    );
+    // Drive one half-transcript-capacity burst per observed round so the event replay ring
+    // itself must evict, independent of PTY-to-event-loop scheduling on a loaded host.
+    session.msg(&["wait", "text", "ready", "-w", "1"]);
+    for round in 1..=12 {
+        session.msg(&["typing", "go\n", "-w", "1"]);
+        session.msg(&[
+            "wait",
+            "text",
+            &format!("round-{round}-done"),
+            "-w",
+            "1",
+            "--timeout",
+            "30s",
+        ]);
+    }
+    session.msg(&["wait", "text", "retained-marker", "-w", "1", "--timeout", "30s"]);
+    let mut subscribe = base_command(&session.runtime);
+    let mut sub = subscribe
+        .args(["msg", "-s", &session.socket, "subscribe", "-w", "1", "--since-event", "0"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let reader = BufReader::new(sub.stdout.take().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in reader.lines().take(2) {
+            if tx.send(line.unwrap()).is_err() {
+                break;
+            }
+        }
+    });
+    let ack = rx.recv_timeout(Duration::from_secs(5));
+    let gap = rx.recv_timeout(Duration::from_secs(5));
+    let _ = sub.kill();
+    sub.wait().unwrap();
+    let ack: Value = serde_json::from_str(&ack.unwrap()).unwrap();
+    let gap: Value = serde_json::from_str(&gap.unwrap()).unwrap();
+    assert_eq!(gap["subscription_id"], ack["subscription_id"]);
+    assert_eq!(gap["event"]["type"], "overflow");
+    assert!(gap["event"]["data"]["oldest_sequence"].as_u64().unwrap() > 1);
+    assert!(session.msg(&["get-text", "-w", "1"]).contains("retained-marker"));
+    let hit: Value = serde_json::from_str(&session.msg(&[
+        "find-text",
+        "--pattern",
+        "retained-marker",
+        "-w",
+        "1",
+    ]))
+    .unwrap();
+    assert_eq!(hit["matches"].as_array().unwrap().len(), 1);
+    assert!(
+        !session.try_msg(&["find-text", "--pattern", "[", "--regex", "-w", "1"]).status.success()
+    );
+    let result: Value =
+        serde_json::from_str(&session.msg(&["exec", "--command", "printf counted", "-w", "1"]))
+            .unwrap();
+    assert_eq!(result["stdout"], "counted");
+    assert!(
+        !session.try_msg(&["exec", "--command", "printf counted", "-w", "99"]).status.success()
+    );
+    let captured: Value =
+        serde_json::from_str(&session.msg(&["capture", "-w", "1", "--after-frame", "0"])).unwrap();
+    let png = captured["path"].as_str().unwrap();
+    assert!(fs::metadata(png).unwrap().len() > 0);
+    fs::remove_file(png).unwrap();
+    let unavailable = session.try_msg(&[
+        "capture",
+        "-w",
+        "1",
+        "--after-frame",
+        "18446744073709551615",
+        "--timeout",
+        "100ms",
+    ]);
+    assert!(!unavailable.status.success());
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "real PTY and offscreen GPU"]
+fn private_and_opted_in_failure_artifacts_and_deterministic_profile() {
+    use serde_json::{Value, json};
+    let runtime = tempfile::tempdir_in("/tmp").unwrap();
+    let plan = runtime.path().join("actions.json");
+    let output = runtime.path().join("results.sarif");
+    let artifacts = runtime.path().join("safe");
+    let raw = runtime.path().join("raw");
+    let sentinel = "sensitive-user-sentinel";
+    let font = if cfg!(target_os = "macos") { "Menlo" } else { "DejaVu Sans Mono" };
+    let mut body = json!({"version":2, "vars":{"token":sentinel},"secrets":["token"],"steps":[
+        {"id":"profile","method":"wait_text","params":{"text":"C:C:UTC:xterm-256color:truecolor","common":{"timeout":5000,"target":{"window_id":1}}}},
+        {"id":"font","method":"get_config","params":{"window_id":1},"assert":{"result_pointer":"/config/font/normal/family","result_equals":font}},
+        {"id":"geometry","method":"inspect","params":{"window_id":1},"assert":{"result_pointer":"/window/grid/columns","result_equals":83}},
+        {"id":"write","method":"typing","params":{"window_id":1,"text":"${token}\n"}},
+        {"id":"printed","method":"wait_text","params":{"text":"${token}","common":{"timeout":5000,"target":{"window_id":1}}}},
+        {"id":"grid","method":"get_grid","params":{"target":{"window_id":1}}},
+        {"id":"encoded","method":"transcript","params":{"target":{"window_id":1},"max_bytes":4096,"raw":true}},
+        {"id":"miss","method":"ping","assert":{"result_pointer":"/pong","result_equals":false}}
+    ]});
+    let run = |raw_flag: bool| {
+        let mut cmd = base_command(runtime.path());
+        cmd.args([
+            "test",
+            "--deterministic",
+            "--headless-size",
+            "83x27",
+            "--file",
+            plan.to_str().unwrap(),
+            "--report",
+            "sarif",
+            "--output",
+            output.to_str().unwrap(),
+            "--artifacts-dir",
+            artifacts.to_str().unwrap(),
+            "--on-failure-dump",
+            raw.to_str().unwrap(),
+        ]);
+        if raw_flag {
+            cmd.arg("--include-failure-content");
+        }
+        cmd.args([
+            "--",
+            "sh",
+            "-c",
+            r#"printf '%s:%s:%s:%s:%s\n' "$LC_ALL" "$LANG" "$TZ" "$TERM" "$COLORTERM"; exec cat"#,
+        ]);
+        cmd.output().unwrap()
+    };
+    fs::write(&plan, serde_json::to_vec(&body).unwrap()).unwrap();
+    let result = run(false);
+    assert!(!result.status.success());
+    let stdout = String::from_utf8(result.stdout).unwrap();
+    assert!(
+        stdout.contains(r#""id":"miss""#),
+        "{stdout} {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    for line in stdout.lines() {
+        let event: Value = serde_json::from_str(line).unwrap();
+        if event["type"] == "step" && event["status"] == "ok" {
+            assert_eq!(event["result"], json!({"redacted":true}));
+        }
+    }
+    let report = fs::read_to_string(&output).unwrap();
+    let sarif: Value = serde_json::from_str(&report).unwrap();
+    let rows = sarif["runs"][0]["results"].as_array().unwrap();
+    assert_eq!(rows.len(), 8);
+    assert_eq!(rows.last().unwrap()["kind"], "fail");
+    assert!(rows[..7].iter().all(|row| row["kind"] == "pass"));
+    for text in [stdout, report, String::from_utf8(result.stderr).unwrap()] {
+        assert!(!text.contains(sentinel));
+    }
+    for dir in [&artifacts, &raw] {
+        let entries: Vec<_> = fs::read_dir(dir).unwrap().flatten().collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].file_name(), "miss.metadata.json");
+        assert!(!fs::read_to_string(entries[0].path()).unwrap().contains(sentinel));
+    }
+    let rejected = run(true);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("declare secrets"));
+    assert!(rejected.stdout.is_empty());
+    body["vars"]["token"] = json!("public-fixture");
+    body["secrets"] = json!([]);
+    fs::write(&plan, serde_json::to_vec(&body).unwrap()).unwrap();
+    let permitted = run(true);
+    assert!(!permitted.status.success());
+    for extension in
+        ["metadata.json", "frame.png", "grid.json", "transcript.bin", "presenter_trace.json"]
+    {
+        let file = raw.join(format!("miss.{extension}"));
+        assert!(
+            file.metadata().is_ok_and(|metadata| metadata.len() > 0),
+            "{file:?} {}",
+            String::from_utf8_lossy(&permitted.stderr)
+        );
+    }
+    assert!(
+        String::from_utf8_lossy(&fs::read(raw.join("miss.transcript.bin")).unwrap())
+            .contains("public-fixture")
+    );
+}
+
+#[test]
+#[ignore = "two real headless sessions and owner endpoints"]
+fn discovery_selects_an_explicit_session_and_refuses_ambiguous_mutation() {
+    let first = Session::start("route-first", &marker_program("ROUTE-FIRST"));
+    first.msg(&["wait", "text", "ROUTE-FIRST", "-w", "1"]);
+    let mut second = base_command(&first.runtime);
+    let started = second
+        .args(["--headless", "--session", "route-second", "-e"])
+        .args(marker_program("ROUTE-SECOND"))
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{}", String::from_utf8_lossy(&started.stderr));
+    let call = |args: &[&str]| {
+        base_command(&first.runtime).env_remove("VIVIDA_TARGET").args(args).output().unwrap()
+    };
+    let second_ready =
+        call(&["msg", "--target", "route-second", "wait", "text", "ROUTE-SECOND", "-w", "1"]);
+    let named = call(&["msg", "--target", "route-second", "get-text", "-w", "1"]);
+    let ambiguous = call(&["msg", "typing", "wrong-target"]);
+    let unknown = call(&["msg", "--target", "missing-route", "get-text"]);
+    let quit = call(&["msg", "--target", "route-second", "quit"]);
+    assert!(quit.status.success());
+    assert!(second_ready.status.success());
+    assert!(
+        named.status.success() && String::from_utf8_lossy(&named.stdout).contains("ROUTE-SECOND")
+    );
+    assert!(!unknown.status.success());
+    let diagnostic = String::from_utf8_lossy(&ambiguous.stderr);
+    assert!(
+        !ambiguous.status.success()
+            && diagnostic.contains("route-first")
+            && diagnostic.contains("route-second"),
+        "{diagnostic}"
+    );
+    assert!(!first.msg(&["get-text", "-w", "1"]).contains("wrong-target"));
 }

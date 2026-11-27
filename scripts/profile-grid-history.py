@@ -21,6 +21,11 @@ import tty
 import zlib
 
 
+def host_time_ns():
+    # Both processes must timestamp against the same kernel clock origin.
+    return time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+
+
 def wait_for(predicate, timeout=30):
     deadline = time.monotonic() + timeout
     while not predicate():
@@ -58,10 +63,10 @@ def child(role, directory, producer):
                 ready, _, _ = select.select([0], [], [], 0.01)
                 if ready:
                     key = os.read(0, 1)
-                    instant = time.monotonic_ns()
+                    instant = host_time_ns()
                     os.write(1, key)
                     with (directory / "acks").open("a") as file:
-                        print(instant, file=file)
+                        print(key.hex(), instant, file=file)
             elif (directory / "stop").exists():
                 if not finished:
                     os.write(1, b"\r\nLOAD-DONE\r\n")
@@ -172,15 +177,20 @@ def run(binary, producer, ax_probe, directory, input_only, offscreen):
             reads, frames = [], []
             for _ in range(31):
                 previous_frame = state(second)["frame"]
-                started = time.monotonic_ns()
-                msg("typing", "x", "-w", second)
+                key = chr(ord("a") + n % 26)
+                started = host_time_ns()
+                msg("typing", key, "-w", second)
                 if not input_only:
                     msg("wait", "frame", "--after-frame", str(previous_frame), "-w", second)
-                    frames.append((time.monotonic_ns() - started) / 1e6)
+                    frames.append((host_time_ns() - started) / 1e6)
                 n += 1
                 wait_for(lambda: acknowledgements.exists()
                          and len(acknowledgements.read_text().splitlines()) >= n)
-                received = int(acknowledgements.read_text().splitlines()[n - 1])
+                read_key, stamp = acknowledgements.read_text().splitlines()[n - 1].split()
+                received = int(stamp)
+                assert bytes.fromhex(read_key) == key.encode() and started <= received <= host_time_ns(), (
+                    "uncorrelated PTY acknowledgement", n, read_key, key, received - started
+                )
                 reads.append((received - started) / 1e6)
             output["states"][stage] = {"start": start_state, "end": state(first)}
             output["latency_ms"][stage] = {"pty_read": reads, "frame_ack": frames}

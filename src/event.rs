@@ -1,6 +1,16 @@
 //! Process window events.
 
 use crate::ConfigMonitor;
+#[cfg(any(unix, windows))]
+#[path = "control.rs"]
+pub(crate) mod control;
+#[cfg(any(unix, windows))]
+#[path = "guarded_act.rs"]
+pub(crate) mod guarded_act;
+#[cfg(any(unix, windows))]
+#[path = "semantic_regions.rs"]
+mod semantic_regions;
+
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::cmp::min;
@@ -1137,6 +1147,28 @@ impl Processor {
 
     #[cfg(any(unix, windows))]
     fn handle_ipc_request(&mut self, event_loop: LoopHandle<'_>, request: IpcRequest) {
+        if request.method == "hello"
+            && let Some(credential) = request.params.get("control")
+        {
+            match self.bind_control(credential) {
+                Ok(binding) => {
+                    let reply = binding.public();
+                    request.connection.bind_control(Some(binding));
+                    request
+                        .connection
+                        .reply(request.id, serde_json::json!({"version":2,"control":reply}));
+                },
+                Err(error) => {
+                    request.connection.bind_control(None);
+                    request.connection.error(request.id, error);
+                },
+            }
+            return;
+        }
+        if let Err(error) = self.check_control(&request) {
+            request.connection.error(request.id, error);
+            return;
+        }
         if request.method == "hello" {
             request.connection.reply(
                 request.id,
@@ -1377,6 +1409,29 @@ impl Processor {
                         format!("failed to serialize configuration: {error}"),
                     )),
                 }
+            },
+            "semantic_regions" => decode_ipc_params::<IpcTarget>(&request).and_then(|params|
+                self.resolve_ipc_target(params.window_id).map(|target| {
+                    let window = &self.windows[&target];
+                    window.automation.act.regions.observe(window)
+                })
+            ),
+            "publish_regions" => self.publish_regions(&request),
+            "control_status" => decode_ipc_params::<IpcTarget>(&request).and_then(|params|
+                self.resolve_ipc_target(params.window_id).map(|target| {
+                    let window = &self.windows[&target];
+                    serde_json::json!({"window_id":window.ipc_window_id(), "incarnation":window.automation.act.incarnation(),
+                        "last_act_key":window.automation.act.last_key(),"screen_sequence":window.automation.screen_sequence,
+                        "frame_sequence":window.automation.frame_sequence})
+                })
+            ),
+            "grant_control" => self.grant_control(&request),
+            "revoke_control" => self.revoke_control(&request),
+            "act" => {
+                if let Err(error) = self.guarded_act(&request) {
+                    request.connection.error(request.id, error);
+                }
+                return;
             },
             "typing" => {
                 let params: IpcTyping = match decode_ipc_params(&request) {
@@ -3137,6 +3192,7 @@ impl Processor {
             .iter()
             .map(|pending| pending.deadline)
             .chain(window.automation.waiters.iter().map(|waiter| waiter.deadline))
+            .chain(window.automation.act.deadline())
             .chain(gesture_due)
             .min();
         for waiter in &window.automation.waiters {
@@ -3231,6 +3287,7 @@ impl Processor {
 
     #[cfg(any(unix, windows))]
     fn evaluate_waiters(&mut self, window_id: WindowId) {
+        self.evaluate_guarded_act(window_id);
         let Some(window) = self.windows.get_mut(&window_id) else {
             return;
         };
@@ -4973,22 +5030,21 @@ impl Processor {
                 if let Some(window) = self.windows.get(window_id) {
                     #[cfg(any(target_os = "macos", windows))]
                     let (start, end) = window.take_pty_output((start, end));
-                    let bytes = window
-                        .automation
-                        .transcript
-                        .lock()
-                        .unwrap()
-                        .range(start, end.saturating_sub(start) as usize);
-                    // Subscription delivery and replay retention must not hold up PTY reads.
-                    if let Ok(bytes) = bytes {
-                        self.automation.emit_output(window.ipc_window_id(), start, &bytes);
-                    }
+                    self.automation.publish_pty_range(
+                        window.ipc_window_id(),
+                        &window.automation.transcript,
+                        start,
+                        end,
+                    );
                 }
                 self.evaluate_waiters(*window_id);
                 self.schedule_automation_timer(*window_id);
             },
             #[cfg(any(unix, windows))]
             (EventType::Terminal(TerminalEvent::PtyWriteComplete(token)), Some(window_id)) => {
+                if let Some(window) = self.windows.get_mut(window_id) {
+                    window.automation.act.acknowledge(token);
+                }
                 if let Some(window) = self.windows.get_mut(window_id)
                     && let Some(index) = window
                         .automation

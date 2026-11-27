@@ -80,10 +80,113 @@ the NDJSON events still go to stdout.
 `vivido test --session NAME --file plan.json` runs a plan inside an ephemeral headless session
 of its own: it spawns the session (with `--headless-size` and an optional `-- SHELL...`
 program for the first window), executes with `run-plan` semantics, and shuts the session down
-afterwards. A failing run writes `<step>.grid.txt` and `<step>.screenshot.json` captures into
-`--artifacts-dir` (default `vivido-test-artifacts`), and `--keep-failed` leaves the failed
-session running with reattach instructions instead of tearing it down. The session name must
-not already exist; a generated `vivido-test-<pid>` name is used when `--session` is omitted.
+afterwards. A failing run writes a private `<step>.metadata.json` under `--artifacts-dir`
+(default `vivido-test-artifacts`). It records the window ID, grid dimensions and observed
+screen, frame and output sequences. `--keep-failed` retains the session for inspection.
+An omitted session name defaults to `vivido-test-<pid>`. Explicit names must be unused.
+
+`vivido test --deterministic` starts from a fresh configuration, uses a 12-point Menlo
+(macOS), Consolas (Windows) or DejaVu Sans Mono (Linux) face, and sets `LC_ALL=C`,
+`LANG=C`, `TZ=UTC`, `TERM=xterm-256color` and `COLORTERM=truecolor`. The headless
+scale is 1.0. Choose geometry with `--headless-size` (default 100×30 cells). Install the
+specified font and use the same OS, font revision and graphics backend for pixel comparisons.
+
+Both runners accept `--on-failure-dump DIR` to write numeric metadata for each failed
+step. For a trusted public fixture, add `--include-failure-content` to capture its actual
+viewport PNG, grid JSON, last 64 KiB of raw transcript, and up to 128 presenter trace events.
+Each file is limited to 16 MiB. Treat this directory as private. Plans declaring `secrets`
+reject content-bearing dumps and screenshots before executing any steps. Their assertions
+and bindings use the real results in memory. NDJSON, JUnit and SARIF disclose step identity
+and success or failure while withholding result payloads and free-form failure excerpts.
+Choose public names for suites, steps and files. Put secrets in a private plan file or stdin.
+Command-line `--set` values are visible to process inspection.
+
+## Guarded actions
+
+`vivido msg inspect -w ID` returns `window.act_incarnation`, `window.last_act_key` and
+`window.sequences`. Submit JSON through `vivido msg act --file PATH` or stdin. For example:
+
+```json
+{
+  "window_id": 1, "incarnation": "<act_incarnation>", "idempotency_key": 1,
+  "expected_screen": 12,
+  "actions": [{"typing": "answer"}, {"key": {"key": "Enter"}}],
+  "wait": {"text": "Saved"}, "timeout": 5000
+}
+```
+
+Supply the next consecutive key for that terminal and at least one exact published
+`expected_screen` or `expected_frame` sequence. The event loop validates the target,
+preconditions and entire batch before enqueuing one tagged PTY write. A batch holds up to
+32 typing, mode-aware paste, or named key actions, with a total of 64 KiB encoded. Keys
+accept a `mods` array. Wait for `"written"`, `"screen_change"`, `"frame"`, or a nonempty
+literal `{"text":"…"}` of up to 1024 bytes. Observation waits require write completion and a
+newer published screen or frame. Timeout is 1 ms through 24 hours. A timeout after acceptance
+does not undo input. A successful receipt contains the completed write sequence, byte count,
+screen and frame sequences, and the grant's source label for scoped input.
+
+Retry the **same** request after connection loss. An in-flight retry returns `action_pending`.
+The most recent completed receipt, including a timeout, is replayable. Reusing its key with
+different parameters returns `idempotency_conflict`. Older keys return `stale_action`.
+`stale_state` means a sequence changed before acceptance. Inspect and decide whether to apply
+the action to the new state. Closing, resetting, or replacing the terminal changes its
+incarnation, so an old target returns `stale_target`.
+
+## Application semantic regions
+
+A cooperating local application can publish its current viewport semantics using
+`vivido msg publish-regions --file PATH` (or stdin) after observing its own window and
+screen sequence. Bounds are zero-based cell rectangles relative to the visible grid.
+
+```json
+{
+  "window_id": 1, "incarnation": "<act_incarnation>", "expected_screen": 12,
+  "regions": [{"id":"save","role":"button","label":"Save",
+    "bounds":{"column":0,"row":2,"columns":6,"rows":1},
+    "state":["enabled"],"actions":["press"]}]
+}
+```
+
+The publication replaces the complete set atomically. Up to 128 regions may have distinct
+IDs and labels of up to 256 UTF-8 bytes without control characters. IDs, roles, states and
+action names use 1–64 ASCII letters, digits, underscores, dots or hyphens. State and action
+lists each hold up to eight items. Every rectangle must fit the current grid. Empty
+publications clear the set. `vivido msg semantic-regions -w ID` returns the current screen
+sequence and regions, or `published:false` after a screen change until the application
+republishes. Action names describe affordances. Automation sends actual input through `act`.
+
+## Scoped automation connections
+
+The existing owner-verified endpoint remains the administrative interface. A trusted controller
+can pass a time-limited, window-specific connection or proxy delegated requests through
+`scoped-control`. A process with direct administrative socket access retains the owner's
+authority. Use this boundary for delegated connections whose caller cannot independently open
+the owner endpoint. Keep the credential in a private directory, including on Windows.
+
+1. Write a grant specification such as
+   `{"window_id":1,"incarnation":"<act_incarnation>","source":"worker-1","scopes":["observe","input"],"ttl_ms":30000}`.
+   Invoke `vivido msg grant-control --file grant.json --output private/lease.json`. The command
+   exclusively creates the credential and prints a public receipt with its numeric `id`.
+2. Invoke `vivido msg scoped-control --lease private/lease.json --file request.json`,
+   with, for example, `{"method":"control_status","params":{"window_id":1}}`. The protocol
+   handshake takes `{"control":<credential>}` and confirms the window, incarnation and grant ID.
+   Each request rechecks the live grant. A failed scoped handshake also denies subsequent requests.
+3. Revoke with `vivido msg revoke-control --file revoke.json`, containing the receipt's
+   `window_id`, `incarnation` and `id`. This cancels an outstanding scoped observation
+   after any input already queued. Terminal reset, replacement and close invalidate every
+   grant for that incarnation. Up to 16 live grants per target may last 1 ms through one hour.
+
+| Scope | Permitted operations |
+| --- | --- |
+| `observe` | `control_status` (numeric sequences, IDs and last action key), `semantic_regions`, `get_text`, `get_grid`, `screenshot`, `transcript` |
+| `input` | `act` with a write-completion wait. Other wait predicates also require `observe`. The timeout must fit within the remaining lease. |
+| `lifecycle` | `reset_terminal`, `restart_terminal`, `close_window` |
+
+Every scoped operation requires an explicit window ID at the method's normal parameter
+location, including `target.window_id` for grid and transcript reads. Global methods,
+subscriptions, host-claimed methods and delegation are owner operations. Set
+`"sensitive":true` in a grant to withhold content-bearing reads and input even when those
+scopes are present. Numeric status and explicitly granted lifecycle operations remain available.
 
 ## Endpoint discovery and targeting
 
@@ -542,7 +645,10 @@ name. A replayable `client_fault` contains the
 window ID in the envelope and only `fault_id`, `class`, and `quarantined`; client bytes, panic
 payloads, paths, and capability material are never included. `client_recovered` follows a completed
 reset. Output data is split into
-at most 64 KiB chunks with start/end offsets and base64 bytes. Screen-change data contains current
+at most 64 KiB chunks with start/end offsets and base64 bytes. If a burst outruns the 1 MiB
+transcript before the event loop can publish it, `overflow` identifies the lost half-open byte
+range with `first_dropped_offset` and `end_dropped_offset` and gives the `oldest_offset` still
+retained. Output subscribers receive this notice before the surviving bytes. Screen-change data contains current
 row replacements. `directory_changed` fires when the local shell reports a new working directory
 through OSC 7 and carries `{"directory":"/path"}`. `progress_changed` fires when an OSC 9;4
 report or a program's spinner title changes the window's progress state or percent, or when a
