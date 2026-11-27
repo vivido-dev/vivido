@@ -5285,6 +5285,7 @@ fn channel_loop(
                         wait_until_video_due(
                             shared,
                             identity,
+                            generation,
                             decoded.pts_us,
                             priming_record,
                             configuration.mode == TrackMode::Live,
@@ -5468,6 +5469,7 @@ fn channel_loop(
                             wait_until_video_due(
                                 shared,
                                 identity,
+                                generation,
                                 decoded.pts_us,
                                 priming_record,
                                 configuration.mode == TrackMode::Live,
@@ -5653,12 +5655,16 @@ fn try_start_synchronized(shared: &Arc<ServiceShared>, identity: TrackIdentity) 
 fn wait_until_video_due(
     shared: &Arc<ServiceShared>,
     identity: TrackIdentity,
+    generation: ChannelGeneration,
     pts_us: i64,
     priming_record: bool,
     live: bool,
 ) -> io::Result<()> {
     if priming_record {
-        return shared.scene.wait_until_due(identity, pts_us, true).map_err(io::Error::other);
+        return shared
+            .scene
+            .wait_until_due(identity, generation, pts_us, true)
+            .map_err(io::Error::other);
     }
     // Live video is already paced by the capture that produced it, so there is nothing to wait
     // for — and this runs on the thread that reads the channel. Sleeping here stops the socket
@@ -5670,7 +5676,7 @@ fn wait_until_video_due(
     }
     loop {
         try_start_synchronized(shared, identity);
-        if shared.scene.paused_frame_due(identity, pts_us) {
+        if shared.scene.paused_frame_due(identity, generation, pts_us).map_err(io::Error::other)? {
             return Ok(());
         }
         let audio = shared
@@ -5678,13 +5684,19 @@ fn wait_until_video_due(
             .active_track(identity.surface(), scene::SLOT_AUDIO)
             .and_then(|identity| lock(&shared.audio_outputs).get(&identity).cloned());
         let Some(audio) = audio else {
-            return shared.scene.wait_until_due(identity, pts_us, false).map_err(io::Error::other);
+            return shared
+                .scene
+                .wait_until_due(identity, generation, pts_us, false)
+                .map_err(io::Error::other);
         };
         if audio.pts_reached(pts_us) {
             return Ok(());
         }
         if audio.video_gate_stalled() {
-            return shared.scene.wait_until_due(identity, pts_us, false).map_err(io::Error::other);
+            return shared
+                .scene
+                .wait_until_due(identity, generation, pts_us, false)
+                .map_err(io::Error::other);
         }
         // The audio device renders at a fixed rate, so how long this frame is early by is
         // arithmetic. Sleep that instead of polling: the alternative, waking this track's reader
@@ -9164,7 +9176,14 @@ mod tests {
         let shared = service.shared.clone();
         let (done, received) = std::sync::mpsc::channel();
         let waiter = std::thread::spawn(move || {
-            let _ = done.send(wait_until_video_due(&shared, identity, 4_020_000, false, false));
+            let _ = done.send(wait_until_video_due(
+                &shared,
+                identity,
+                ChannelGeneration::ONE,
+                4_020_000,
+                false,
+                false,
+            ));
         });
         if received.recv_timeout(Duration::from_millis(250)).is_err() {
             owners[0].0.play(&first_video, 4_020_000, 1, 1_000_000).unwrap();
@@ -9176,6 +9195,49 @@ mod tests {
         waiter.join().unwrap();
         owners[0].0.play(&first_video, 4_000_000, 1, 1_000_000).unwrap();
         assert!(owners.iter().all(|owner| owner.3.enabled_for_test()));
+        // A backward seek must retire a reader waiting on a future picture even while the
+        // linked device remains healthy. Both owners use the same local surface and track IDs.
+        let shared = service.shared.clone();
+        let (done, received) = std::sync::mpsc::channel();
+        let stale = std::thread::spawn(move || {
+            let result = wait_until_video_due(
+                &shared,
+                identity,
+                ChannelGeneration::ONE,
+                60_000_000,
+                false,
+                false,
+            );
+            let _ = done.send(result);
+        });
+        assert!(matches!(
+            received.recv_timeout(Duration::from_millis(30)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        owners[0]
+            .0
+            .advance_channel(
+                &first_video,
+                vivid_protocol::registry::channel_advance_reason::TIMELINE_DISCONTINUITY,
+                &RequestMetadata::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            received.recv_timeout(Duration::from_millis(500)).unwrap().unwrap_err().to_string(),
+            "stale channel generation"
+        );
+        stale.join().unwrap();
+        assert!(
+            service
+                .shared
+                .scene
+                .wait_until_due(identity, ChannelGeneration::ONE, 60_000_000, true)
+                .is_err()
+        );
+        assert_eq!(
+            owners[1].0.query_track(&owners[1].1).unwrap().channel_generation,
+            ChannelGeneration::ONE
+        );
         // CHANNEL_EOS completion must be observable without first issuing blocking DRAIN.
         owners[0].3.finish_decode();
         owners[0].3.signal_eos();

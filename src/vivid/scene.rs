@@ -236,6 +236,18 @@ struct Track {
     audio_gain: AudioGain,
 }
 
+impl Track {
+    fn check_pacing_channel(&self, generation: ChannelGeneration) -> Result<(), &'static str> {
+        if self.state.channel_generation != generation {
+            return Err("stale channel generation");
+        }
+        if self.state.milestones & MILESTONE_CHANNEL_DETACHED != 0 {
+            return Err("track channel is detached");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct PlaybackClock {
     synchronized_pending: bool,
@@ -1107,18 +1119,22 @@ impl SharedScene {
 
     /// Paused video uses the frozen scene clock, including one picture that brackets a seek.
     /// The audio gate cannot release it: a paused device intentionally consumes no samples.
-    pub fn paused_frame_due(&self, identity: TrackIdentity, pts_us: i64) -> bool {
+    pub fn paused_frame_due(
+        &self,
+        identity: TrackIdentity,
+        generation: ChannelGeneration,
+        pts_us: i64,
+    ) -> Result<bool, &'static str> {
         let state = self.lock();
-        let Some(track) = state.tracks.get(&identity) else {
-            return false;
-        };
+        let track = state.tracks.get(&identity).ok_or("track does not exist")?;
+        track.check_pacing_channel(generation)?;
         let Some(clock) = track.playback else {
-            return false;
+            return Ok(false);
         };
-        clock.started_at.is_none()
+        Ok(clock.started_at.is_none()
             && clock.start_media_epoch == track.state.media_epoch
             && (pts_us <= clock.current_pts_us()
-                || track.frame.as_ref().is_none_or(|frame| frame.pts_us < clock.start_pts_us))
+                || track.frame.as_ref().is_none_or(|frame| frame.pts_us < clock.start_pts_us)))
     }
 
     /// Where the track's clock reads now, which a paused clock holds at its start.
@@ -1728,15 +1744,14 @@ impl SharedScene {
     pub fn wait_until_due(
         &self,
         identity: TrackIdentity,
+        generation: ChannelGeneration,
         pts_us: i64,
         priming_record: bool,
     ) -> Result<(), &'static str> {
         let mut state = self.lock();
         loop {
             let track = state.tracks.get(&identity).ok_or("track does not exist")?;
-            if track.state.milestones & MILESTONE_CHANNEL_DETACHED != 0 {
-                return Err("track channel is detached");
-            }
+            track.check_pacing_channel(generation)?;
             if track.configuration.mode != TrackMode::Timed
                 || track.frame.is_none()
                 || pts_us == i64::MIN
@@ -3334,7 +3349,8 @@ mod tests {
         let priming_scene = scene.clone();
         let (priming_done_tx, priming_done_rx) = std::sync::mpsc::channel();
         let priming = std::thread::spawn(move || {
-            let result = priming_scene.wait_until_due(track_identity, 20_000, true);
+            let result =
+                priming_scene.wait_until_due(track_identity, ChannelGeneration::ONE, 20_000, true);
             priming_done_tx.send(()).unwrap();
             result
         });
@@ -3346,8 +3362,9 @@ mod tests {
         priming.join().unwrap().unwrap();
 
         let waiting_scene = scene.clone();
-        let waiting =
-            std::thread::spawn(move || waiting_scene.wait_until_due(track_identity, 40_000, false));
+        let waiting = std::thread::spawn(move || {
+            waiting_scene.wait_until_due(track_identity, ChannelGeneration::ONE, 40_000, false)
+        });
         std::thread::sleep(Duration::from_millis(10));
         assert!(
             !waiting.is_finished(),
@@ -3372,7 +3389,7 @@ mod tests {
         scene.start_playback(track_identity, 1_000_000).unwrap();
         scene.pause_playback(track_identity).unwrap();
         assert_eq!(scene.playback_start_pts_us(track_identity), Some(1_000_000));
-        scene.wait_until_due(track_identity, 1_000_000, true).unwrap();
+        scene.wait_until_due(track_identity, ChannelGeneration::ONE, 1_000_000, true).unwrap();
         scene
             .publish_decoded_frame(
                 track_identity,
@@ -3400,7 +3417,7 @@ mod tests {
         scene.flush_playback(track_identity, 3).unwrap();
         scene.start_playback(track_identity, 1_000_000).unwrap();
         scene.pause_playback(track_identity).unwrap();
-        scene.wait_until_due(track_identity, 1_000_000, true).unwrap();
+        scene.wait_until_due(track_identity, ChannelGeneration::ONE, 1_000_000, true).unwrap();
         scene
             .publish_decoded_frame(
                 track_identity,
@@ -3420,8 +3437,9 @@ mod tests {
             .unwrap();
 
         let held_scene = scene.clone();
-        let held =
-            std::thread::spawn(move || held_scene.wait_until_due(track_identity, 1_040_000, true));
+        let held = std::thread::spawn(move || {
+            held_scene.wait_until_due(track_identity, ChannelGeneration::ONE, 1_040_000, true)
+        });
         std::thread::sleep(Duration::from_millis(20));
         assert!(
             !held.is_finished(),
@@ -3435,7 +3453,7 @@ mod tests {
         assert_eq!(scene.playback_start_pts_us(track_identity), Some(1_000_000));
         assert_eq!(scene.playback_position_pts_us(track_identity), Some(1_005_000));
         assert!(
-            !scene.paused_frame_due(track_identity, 1_040_000),
+            !scene.paused_frame_due(track_identity, ChannelGeneration::ONE, 1_040_000).unwrap(),
             "the physical pause observation must not become a new seek target"
         );
 
@@ -3447,7 +3465,12 @@ mod tests {
         let target_scene = scene.clone();
         let (done, received) = std::sync::mpsc::channel();
         let target = std::thread::spawn(move || {
-            let result = target_scene.wait_until_due(track_identity, 1_040_000, false);
+            let result = target_scene.wait_until_due(
+                track_identity,
+                ChannelGeneration::ONE,
+                1_040_000,
+                false,
+            );
             let _ = done.send(result);
         });
         if received.recv_timeout(Duration::from_millis(250)).is_err() {
@@ -3462,8 +3485,9 @@ mod tests {
         frame.pts_us = 1_040_000;
         scene.publish_decoded_frame(track_identity, ChannelGeneration::ONE, frame).unwrap();
         let next_scene = scene.clone();
-        let next =
-            std::thread::spawn(move || next_scene.wait_until_due(track_identity, 1_080_000, false));
+        let next = std::thread::spawn(move || {
+            next_scene.wait_until_due(track_identity, ChannelGeneration::ONE, 1_080_000, false)
+        });
         std::thread::sleep(Duration::from_millis(20));
         assert!(!next.is_finished(), "paused seek released more than one target picture");
         scene.start_playback(track_identity, 1_080_000).unwrap();
