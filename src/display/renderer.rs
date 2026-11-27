@@ -1485,6 +1485,45 @@ fn create_window_surface(
     Ok(surface)
 }
 
+#[cfg(all(feature = "gpu-sharing", target_os = "linux"))]
+fn shareable_offscreen_device(
+    adapter: &wgpu::Adapter,
+    descriptor: &wgpu::DeviceDescriptor<'_>,
+) -> Option<(wgpu::Device, wgpu::Queue)> {
+    use vivid_sdk::gpu_share::dmabuf::required_extensions;
+    use wgpu::hal::api::Vulkan;
+
+    // SAFETY: borrow the adapter for capability inspection and creation of a child device.
+    let native = unsafe { adapter.as_hal::<Vulkan>() }?;
+    let caps = native.physical_device_capabilities();
+    let version =
+        native.shared_instance().instance_api_version().min(caps.properties().api_version);
+    let extensions = required_extensions(version)?;
+    if !extensions.iter().all(|ext| caps.supports_extension(ext)) {
+        return None;
+    }
+    // SAFETY: extend WGPU's device configuration only with advertised extensions.
+    // Features, limits, queue families and the rest of its creation chain stay intact.
+    let opened = unsafe {
+        native.open_with_callback(
+            descriptor.required_features,
+            &descriptor.required_limits,
+            &descriptor.memory_hints,
+            Some(Box::new(move |args| {
+                for &name in extensions {
+                    if !args.extensions.contains(&name) {
+                        args.extensions.push(name);
+                    }
+                }
+            })),
+        )
+    }
+    .ok()?;
+    drop(native);
+    // SAFETY: the HAL device comes from this adapter and the exact descriptor above.
+    unsafe { adapter.create_device_from_hal::<Vulkan>(opened, descriptor) }.ok()
+}
+
 /// Create a wgpu device with no surface behind it.
 ///
 /// Tries a real GPU first, then falls back to a software adapter (lavapipe on Linux, WARP on
@@ -1523,11 +1562,14 @@ fn offscreen_device() -> Result<(wgpu::Device, wgpu::Queue), Error> {
                     log::warn!("Using a software renderer; frames will be slow to produce");
                 }
 
-                return block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                    label: Some("vivido.headless"),
-                    ..Default::default()
-                }))
-                .map_err(|err| Error::NoOffscreenAdapter(err.to_string()));
+                let descriptor =
+                    wgpu::DeviceDescriptor { label: Some("vivido.headless"), ..Default::default() };
+                #[cfg(all(feature = "gpu-sharing", target_os = "linux"))]
+                if let Some(pair) = shareable_offscreen_device(&adapter, &descriptor) {
+                    return Ok(pair);
+                }
+                return block_on(adapter.request_device(&descriptor))
+                    .map_err(|err| Error::NoOffscreenAdapter(err.to_string()));
             },
             Err(err) => attempts
                 .push(format!("{power:?}{}: {err}", if fallback { " (fallback)" } else { "" })),
