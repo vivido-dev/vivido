@@ -31,6 +31,7 @@ vvssh option:
   --separate-media-transport  Use independent realtime and bulk SSH connections (default).
   --no-receive-drops          Do not start the optional remote vvreceive helper.
   --mic                       Prepare a remote microphone (Linux/macOS; requires vvmic).
+  --raster-keyboard           Forward the hosting raster app's keyboard service (POSIX remote).
   --no-agent-mesh             Do not bridge the agent mesh to the remote host.
 
 When `vvagent` is installed on both ends, vvssh also bridges the agent mesh over a separate SSH
@@ -57,6 +58,7 @@ enum RemotePlatform {
 }
 
 struct SshInvocation {
+    keyboard_endpoint: Option<String>,
     connection: Vec<OsString>,
     remote_shell: Vec<OsString>,
 }
@@ -74,6 +76,7 @@ struct BuiltSshArguments {
     setup: Vec<OsString>,
     interactive: Vec<OsString>,
     secret_path: String,
+    keyboard_directory: Option<String>,
     media: Vec<MediaForward>,
 }
 
@@ -114,7 +117,42 @@ fn run() -> Result<u8, String> {
     let receive_drops = take_receive_drop_flag(&mut arguments);
     let microphone = take_microphone_flag(&mut arguments);
     let agent_mesh = !take_leading_flag(&mut arguments, "--no-agent-mesh");
+    let keyboard = take_leading_flag(&mut arguments, "--raster-keyboard");
     let mut invocation = parse_ssh_invocation(arguments)?;
+    if keyboard && invocation.remote_shell.is_empty() {
+        return Err("--raster-keyboard requires a remote application command".into());
+    }
+    let keyboard_owner = if keyboard {
+        #[cfg(not(unix))]
+        return Err("raster keyboard forwarding requires a local Unix domain socket".into());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
+            let endpoint = env::var("VIVID_GUI_KEYBOARD_ENDPOINT")
+                .map_err(|_| "raster keyboard endpoint is absent")?;
+            let path = Path::new(&endpoint);
+            let parent = path.parent().and_then(|p| std::fs::symlink_metadata(p).ok());
+            if !path.is_absolute()
+                || endpoint.contains([':', '\n', '\r'])
+                || endpoint.len() > 103
+                || !parent.is_some_and(|p| p.is_dir() && p.permissions().mode() & 0o077 == 0)
+                || !std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket())
+            {
+                return Err("raster keyboard endpoint is not a private Unix socket".into());
+            }
+            let owner = zeroize::Zeroizing::new(
+                env::var("VIVID_GUI_KEYBOARD_OWNER")
+                    .map_err(|_| "raster keyboard owner is absent")?,
+            );
+            if owner.len() != 32 || !owner.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err("invalid raster keyboard owner".into());
+            }
+            invocation.keyboard_endpoint = Some(endpoint);
+            Some(owner)
+        }
+    } else {
+        None::<zeroize::Zeroizing<String>>
+    };
 
     let endpoint = env::var("VIVID_ENDPOINT_CONTROL")
         .map_err(|_| "VIVID_ENDPOINT_CONTROL is not set; run vvssh inside Vivido".to_owned())?;
@@ -150,13 +188,13 @@ fn run() -> Result<u8, String> {
         }
     }
     let mesh_connection = invocation.connection.clone();
-    let built = build_ssh_arguments(
+    let mut built = build_ssh_arguments(
         invocation,
         &endpoint,
         std::process::id(),
         nonce,
         separate_media,
-        receive_drops,
+        receive_drops && !keyboard,
         remote_platform,
     )?;
     let media_paths =
@@ -168,35 +206,33 @@ fn run() -> Result<u8, String> {
         .stdout(Stdio::null())
         .spawn()
         .map_err(|error| format!("could not provision remote Vivid root secret: {error}"))?;
-    let transfer_result = setup
+    let mut provision = setup
         .stdin
         .take()
-        .ok_or_else(|| "could not open protected root-secret channel".to_owned())?
-        .write_all(root_secret.as_bytes());
+        .ok_or_else(|| "could not open protected root-secret channel".to_owned())?;
+    let transfer_result = if let Some(keyboard_owner) = keyboard_owner {
+        writeln!(provision, "{root_secret}")
+            .and_then(|()| writeln!(provision, "{}", keyboard_owner.as_str()))
+    } else {
+        provision.write_all(root_secret.as_bytes())
+    };
+    drop(provision);
     let setup_status =
         setup.wait().map_err(|error| format!("root-secret setup failed: {error}"))?;
-    if let Err(error) = transfer_result {
-        let _ = cleanup_remote_secret(
-            &credential_broker,
-            &ssh,
-            &built.setup,
-            &built.secret_path,
-            remote_platform,
-        );
-        return Err(format!("could not transfer Vivid root secret: {error}"));
-    }
     if !setup_status.success() {
-        let _ = cleanup_remote_secret(
-            &credential_broker,
-            &ssh,
-            &built.setup,
-            &built.secret_path,
-            remote_platform,
-        );
+        // Keyboard provisioning creates its private directory exclusively and cleans
+        // up its own partial write. A failed mkdir must never remove someone else's files.
+        if built.keyboard_directory.is_none() {
+            let _ = cleanup_remote_paths(&credential_broker, &ssh, &built, &[], remote_platform);
+        }
         return Err("remote host rejected the protected Vivid root-secret setup channel".into());
     }
+    if let Err(error) = transfer_result {
+        let _ = cleanup_remote_paths(&credential_broker, &ssh, &built, &[], remote_platform);
+        return Err(format!("could not transfer Vivid root secret: {error}"));
+    }
     let mut media = Vec::with_capacity(built.media.len());
-    for forward in built.media {
+    for forward in std::mem::take(&mut built.media) {
         let (lane, arguments) = (forward.lane, forward.arguments.clone());
         match start_media_forward(&credential_broker, &ssh, forward) {
             Ok(child) => media.push(media::MediaLane::start(
@@ -211,8 +247,7 @@ fn run() -> Result<u8, String> {
                 let _ = cleanup_remote_paths(
                     &credential_broker,
                     &ssh,
-                    &built.setup,
-                    &built.secret_path,
+                    &built,
                     &media_paths,
                     remote_platform,
                 );
@@ -222,13 +257,15 @@ fn run() -> Result<u8, String> {
     }
     // The agent mesh rides its own connection and its own lifetime: it may reconnect while the
     // session lasts, and it ends when the session does.
-    let mesh_lane = agent_mesh.then(mesh::local_vvagent).flatten().map(|vvagent| {
+    let mesh_lane = (agent_mesh && !keyboard).then(mesh::local_vvagent).flatten().map(|vvagent| {
         mesh::Lane::start_vvagent(
             vvagent,
             mesh::lane_arguments(&ssh, &mesh_connection, remote_platform, std::process::id()),
             credential_broker.unattended(),
         )
     });
+    // In keyboard mode ssh inherits the compositor's dedicated lifetime pipe.
+    // Its EOF reaches the remote app even when the local wrapper dies first.
     let status =
         match credential_broker.command(&ssh, "interactive").args(&built.interactive).status() {
             Ok(status) => status,
@@ -237,8 +274,7 @@ fn run() -> Result<u8, String> {
                 let _ = cleanup_remote_paths(
                     &credential_broker,
                     &ssh,
-                    &built.setup,
-                    &built.secret_path,
+                    &built,
                     &media_paths,
                     remote_platform,
                 );
@@ -250,14 +286,7 @@ fn run() -> Result<u8, String> {
         lane.stop();
     }
     drop(media);
-    let _ = cleanup_remote_paths(
-        &credential_broker,
-        &ssh,
-        &built.setup,
-        &built.secret_path,
-        &media_paths,
-        remote_platform,
-    );
+    let _ = cleanup_remote_paths(&credential_broker, &ssh, &built, &media_paths, remote_platform);
 
     Ok(status.code().and_then(|code| u8::try_from(code).ok()).unwrap_or(1))
 }
@@ -396,7 +425,7 @@ fn parse_ssh_invocation(arguments: Vec<OsString>) -> Result<SshInvocation, Strin
         if options_done || !argument.starts_with('-') || argument == "-" {
             let connection = arguments[..=index].to_vec();
             let remote_shell = arguments[index + 1..].to_vec();
-            return Ok(SshInvocation { connection, remote_shell });
+            return Ok(SshInvocation { connection, remote_shell, keyboard_endpoint: None });
         }
         if argument == "--" {
             options_done = true;
@@ -512,6 +541,9 @@ fn build_ssh_arguments(
             receive_drops,
         ),
         RemotePlatform::Windows => {
+            if invocation.keyboard_endpoint.is_some() {
+                return Err("raster keyboard forwarding requires a POSIX SSH server".into());
+            }
             build_windows_ssh_arguments(invocation, local_target, process_id, nonce, separate_media)
         },
     }
@@ -526,7 +558,12 @@ fn build_posix_ssh_arguments(
     receive_drops: bool,
 ) -> Result<BuiltSshArguments, String> {
     let remote_socket = format!("/tmp/vivido-vivid-{process_id}-{nonce}.sock");
-    let secret_file = format!("/tmp/vivido-vivid-{process_id}-{nonce}.secret");
+    let keyboard_directory =
+        invocation.keyboard_endpoint.as_ref().map(|_| format!("/tmp/vvkb-{process_id}-{nonce}"));
+    let secret_file = keyboard_directory.as_ref().map_or_else(
+        || format!("/tmp/vivido-vivid-{process_id}-{nonce}.secret"),
+        |dir| format!("{dir}/credentials"),
+    );
     let remote_endpoint = format!("unix:{remote_socket}");
     let realtime_socket =
         separate_media.then(|| format!("/tmp/vivido-vivid-{process_id}-{nonce}-realtime.sock"));
@@ -555,17 +592,49 @@ fn build_posix_ssh_arguments(
     // otherwise select the compatible system entry before the login shell starts.
     let remote_term = "case \"${TERM-}\" in vivido|vivido-direct) if ! command -v infocmp >/dev/null 2>&1 || ! infocmp \"$TERM\" >/dev/null 2>&1; then TERM=xterm-256color; export TERM; fi;; esac; ";
     let login_shell = posix_login_shell(&invocation.remote_shell)?;
-    let connection = invocation.connection;
+    let mut connection = invocation.connection;
+    if keyboard_directory.is_some() {
+        // Override even an explicit -t on the user's command: the credential
+        // provisioning stream and the application lifetime stream require no PTY.
+        let mut index = 0;
+        while index + 1 < connection.len() {
+            let argument = connection[index].to_string_lossy();
+            if argument == "--" {
+                break;
+            }
+            index += if argument.len() == 2 && ssh_option_takes_value(&argument) { 2 } else { 1 };
+        }
+        connection.insert(index, "-T".into());
+    }
+    let credentials = shell_quote(&secret_file);
+    let mut setup = connection.clone();
+    let discover = if let Some(directory) = &keyboard_directory {
+        let socket = shell_quote(&format!("{directory}/keyboard.sock"));
+        let directory = shell_quote(directory);
+        setup.push(format!("umask 077 && mkdir {directory} && {{ cat > {credentials} || {{ rm -f {credentials}; rmdir {directory}; exit 1; }}; }}").into());
+        format!(
+            "{{ IFS= read -r VIVID_ROOT_SECRET && IFS= read -r VIVID_GUI_KEYBOARD_OWNER; }} < {credentials} && rm -f {credentials} && export VIVID_GUI_KEYBOARD_ENDPOINT={socket} VIVID_GUI_KEYBOARD_OWNER"
+        )
+    } else {
+        setup.push(format!("umask 077 && cat > {credentials}").into());
+        format!("VIVID_ROOT_SECRET=$(cat {credentials}) && rm -f {credentials}")
+    };
+    let login_shell = if let Some(directory) = &keyboard_directory {
+        let socket = shell_quote(&format!("{directory}/keyboard.sock"));
+        let directory = shell_quote(directory);
+        // The application cannot consume keyboard provisioning or terminal input.
+        // Preserve stdin for the EOF watcher even under POSIX background-job rules.
+        format!(
+            "exec 3<&0; ({login_shell}) </dev/null 3<&- & app=$!; (IFS= read -r closed <&3; kill -TERM \"$app\" 2>/dev/null) & watcher=$!; wait \"$app\"; result=$?; kill \"$watcher\" 2>/dev/null; rm -f {socket}; rmdir {directory} 2>/dev/null; exit \"$result\""
+        )
+    } else {
+        login_shell
+    };
     let remote_command = format!(
-        "VIVID_ROOT_SECRET=$(cat {}) && rm -f {} && export VIVID_ROOT_SECRET && export VIVID_REMOTE=1{anchor_transport} VIVID_ENDPOINT_CONTROL={}{media_environment}; {remote_term}{receiver}{login_shell}",
-        shell_quote(&secret_file),
-        shell_quote(&secret_file),
+        "{discover} && export VIVID_ROOT_SECRET && export VIVID_REMOTE=1{anchor_transport} VIVID_ENDPOINT_CONTROL={}{media_environment} || exit 1; {remote_term}{receiver}{login_shell}",
         shell_quote(&remote_endpoint),
     );
     let remote_forward = format!("{remote_socket}:{local_target}");
-
-    let mut setup = connection.clone();
-    setup.push(OsString::from(format!("umask 077 && cat > {}", shell_quote(&secret_file))));
     let mut arguments = vec![
         OsString::from("-tt"),
         OsString::from("-o"),
@@ -582,6 +651,11 @@ fn build_posix_ssh_arguments(
         OsString::from("-R"),
         OsString::from(remote_forward),
     ];
+    if let (Some(directory), Some(endpoint)) = (&keyboard_directory, &invocation.keyboard_endpoint)
+    {
+        arguments.extend(["-R".into(), format!("{directory}/keyboard.sock:{endpoint}").into()]);
+        arguments[0] = "-T".into();
+    }
     arguments.extend(connection.iter().cloned());
     arguments.push(OsString::from(remote_command));
     let mut media = Vec::new();
@@ -605,7 +679,13 @@ fn build_posix_ssh_arguments(
             BULK_READY,
         ));
     }
-    Ok(BuiltSshArguments { setup, interactive: arguments, secret_path: secret_file, media })
+    Ok(BuiltSshArguments {
+        setup,
+        interactive: arguments,
+        secret_path: secret_file,
+        keyboard_directory,
+        media,
+    })
 }
 
 fn posix_media_forward(
@@ -704,7 +784,13 @@ fn build_windows_ssh_arguments(
         ));
     }
 
-    Ok(BuiltSshArguments { setup, interactive: arguments, secret_path: secret_directory, media })
+    Ok(BuiltSshArguments {
+        setup,
+        interactive: arguments,
+        secret_path: secret_directory,
+        keyboard_directory: None,
+        media,
+    })
 }
 
 fn windows_media_forward(
@@ -880,33 +966,20 @@ fn local_forward_target(endpoint: &str) -> Result<String, String> {
     Err(format!("expected a unix: or loopback tcp: VIVID_ENDPOINT_CONTROL, got {endpoint}"))
 }
 
-fn cleanup_remote_secret(
-    credential_broker: &CredentialBroker,
-    ssh: &OsStr,
-    setup_arguments: &[OsString],
-    secret_file: &str,
-    remote_platform: RemotePlatform,
-) -> Result<(), String> {
-    let mut arguments = setup_arguments[..setup_arguments.len().saturating_sub(1)].to_vec();
-    arguments.push(cleanup_remote_command(secret_file, &[], remote_platform));
-    credential_broker
-        .command(ssh, "cleanup")
-        .args(arguments)
-        .status()
-        .map(|_| ())
-        .map_err(|error| format!("could not clean remote root secret: {error}"))
-}
-
 fn cleanup_remote_paths(
     credential_broker: &CredentialBroker,
     ssh: &OsStr,
-    setup_arguments: &[OsString],
-    secret_file: &str,
+    built: &BuiltSshArguments,
     media_paths: &[String],
     remote_platform: RemotePlatform,
 ) -> Result<(), String> {
-    let mut arguments = setup_arguments[..setup_arguments.len().saturating_sub(1)].to_vec();
-    arguments.push(cleanup_remote_command(secret_file, media_paths, remote_platform));
+    let mut arguments = built.setup[..built.setup.len().saturating_sub(1)].to_vec();
+    arguments.push(cleanup_remote_command(
+        &built.secret_path,
+        media_paths,
+        built.keyboard_directory.as_deref(),
+        remote_platform,
+    ));
     credential_broker
         .command(ssh, "cleanup")
         .args(arguments)
@@ -918,6 +991,7 @@ fn cleanup_remote_paths(
 fn cleanup_remote_command(
     secret_file: &str,
     media_paths: &[String],
+    keyboard_directory: Option<&str>,
     remote_platform: RemotePlatform,
 ) -> OsString {
     match remote_platform {
@@ -925,6 +999,15 @@ fn cleanup_remote_command(
             let mut paths = Vec::with_capacity(media_paths.len() + 1);
             paths.push(shell_quote(secret_file));
             paths.extend(media_paths.iter().map(|path| shell_quote(path)));
+            if let Some(directory) = keyboard_directory {
+                paths.push(shell_quote(&format!("{directory}/keyboard.sock")));
+                return format!(
+                    "rm -f {paths}; if test -d {dir}; then rmdir {dir}; fi",
+                    paths = paths.join(" "),
+                    dir = shell_quote(directory)
+                )
+                .into();
+            }
             OsString::from(format!("rm -f {}", paths.join(" ")))
         },
         RemotePlatform::Windows => {
@@ -947,6 +1030,7 @@ mod tests {
 
     fn invocation(connection: &[&str], remote_shell: &[&str]) -> SshInvocation {
         SshInvocation {
+            keyboard_endpoint: None,
             connection: connection.iter().map(OsString::from).collect(),
             remote_shell: remote_shell.iter().map(OsString::from).collect(),
         }
@@ -998,6 +1082,37 @@ mod tests {
         assert!(command.contains("VIVID_ENDPOINT_CONTROL"));
         assert!(!command.contains("VIVID_ANCHOR_TRANSPORT"));
         assert!(!arguments.iter().any(|argument| argument.contains("0123abcd")));
+    }
+
+    #[test]
+    fn keyboard_ssh_keeps_provisioning_and_application_off_a_forced_pty() {
+        let mut request = invocation(&["-t", "--", "host"], &["editor"]);
+        request.keyboard_endpoint = Some("/tmp/owner-private/local.sock".into());
+        let built = build_ssh_arguments(
+            request,
+            "tcp:127.0.0.1:8888",
+            42,
+            99,
+            false,
+            false,
+            RemotePlatform::Posix,
+        )
+        .unwrap();
+        for command in [&built.setup, &built.interactive] {
+            assert_eq!(
+                &command[command.len() - 5..command.len() - 1],
+                &["-t", "-T", "--", "host"].map(OsString::from)
+            );
+        }
+        assert!(built.setup.last().unwrap().to_string_lossy().contains("umask 077 && mkdir"));
+        assert!(
+            built
+                .interactive
+                .contains(&"/tmp/vvkb-42-99/keyboard.sock:/tmp/owner-private/local.sock".into())
+        );
+        let launch = built.interactive.last().unwrap().to_string_lossy();
+        assert!(launch.contains("read -r VIVID_GUI_KEYBOARD_OWNER"));
+        assert!(!launch.contains("VIVID_GUI_IME_OWNER"));
     }
 
     #[test]
