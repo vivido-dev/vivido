@@ -1034,6 +1034,26 @@ impl SceneRenderer {
         self.gpu_health.failed()
     }
 
+    /// Queues a DX12 copy for a Windows host using a D3D11 consumer device.
+    ///
+    /// # Errors
+    /// Returns an error if there is no source frame or the GPU cannot export it.
+    #[cfg(all(feature = "gpu-sharing", windows))]
+    pub fn begin_windows_shared_frame(
+        &self,
+        pool: &vivid_sdk::gpu_share::Dx12FramePool,
+    ) -> Result<Option<vivid_sdk::gpu_share::Dx12PendingFrame>, ScreenshotError> {
+        if !self.has_rendered_frame {
+            return Err(ScreenshotError::NoPresentedFrame);
+        }
+        self.gpu_health.check().map_err(|error| ScreenshotError::Device(error.to_string()))?;
+        match pool.begin_copy(&self.device, &self.queue, &self.render_target) {
+            Ok(ticket) => Ok(Some(ticket)),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+            Err(error) => Err(ScreenshotError::Readback(error.to_string())),
+        }
+    }
+
     /// Starts GPU export while allowing the native event pump to continue.
     ///
     /// Returns `None` while producer or aggregate capacity is full.

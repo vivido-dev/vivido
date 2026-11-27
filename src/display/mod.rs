@@ -528,6 +528,25 @@ impl Display {
         self.scene_renderer.destroy_gpu_device_for_test()
     }
 
+    /// Starts a private, same-adapter DX12 export from the last rendered terminal frame.
+    ///
+    /// A saturated pool yields `None`. The host can use `begin_screenshot` if the
+    /// adapter or renderer lacks sharing support. Invalidate the pool when its
+    /// owner, geometry, visibility or backing renderer changes.
+    ///
+    /// # Errors
+    /// Returns an error for an unavailable renderer or failed native export.
+    #[cfg(all(feature = "gpu-sharing", windows))]
+    pub fn begin_windows_shared_frame(
+        &self,
+        pool: &vivid_sdk::gpu_share::Dx12FramePool,
+    ) -> Result<Option<vivid_sdk::gpu_share::Dx12PendingFrame>, ScreenshotError> {
+        if self.renderer_unavailable {
+            return Err(ScreenshotError::NoPresentedFrame);
+        }
+        self.scene_renderer.begin_windows_shared_frame(pool)
+    }
+
     /// Starts a GPU export without waiting for completion.
     ///
     /// Returns `None` while producer or aggregate capacity is full.
