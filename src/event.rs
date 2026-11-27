@@ -1582,6 +1582,7 @@ impl Processor {
                             ),
                             MessageType::Warning,
                         );
+                        window.display.pending_update.dirty = true;
                         window.dirty = true;
                         window.display.window.request_redraw();
                         window.automation.waiters.push(Waiter {
@@ -3589,6 +3590,7 @@ impl Processor {
                     };
                     if answer.is_some() {
                         window.message_buffer.remove_target(FILE_DROP_MESSAGE_TARGET);
+                        window.display.pending_update.dirty = true;
                         window.dirty = true;
                         window.display.window.request_redraw();
                     }
