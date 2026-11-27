@@ -440,9 +440,10 @@ impl WindowContext {
 
     /// Checks whether closing this hosted terminal needs running-work confirmation.
     ///
-    /// On macOS a shell back at its prompt can still own background jobs. Query
-    /// one child PID on the terminal worker. Any child or query error warrants
-    /// confirmation. Detached jobs that have left the shell are outside its scope.
+    /// On macOS and Linux an idle shell may still own background jobs. The
+    /// terminal worker checks that shell for children. A child or an inconclusive
+    /// query warrants confirmation. Detached jobs that have left the shell are
+    /// outside its scope.
     #[cfg(any(unix, windows))]
     pub fn has_work_at_close(&self) -> bool {
         if self.automation.exit_status.is_some() {
@@ -465,7 +466,11 @@ impl WindowContext {
             };
             children != 0
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        {
+            linux_shell_has_children(self.shell_pid).unwrap_or(true)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         false
     }
 
@@ -4137,6 +4142,27 @@ fn child_process_name(parent: u32) -> Option<String> {
 }
 
 #[cfg(all(unix, target_os = "linux"))]
+fn linux_shell_has_children(pid: u32) -> std::io::Result<bool> {
+    use std::io::Read as _;
+
+    // Linux lists children for the thread that spawned them. Inspect only this
+    // shell's task directory and read at most one byte per thread. A very large
+    // thread set warrants confirmation without holding up the terminal worker.
+    const MAX_TASKS: usize = 64;
+    let tasks = std::fs::read_dir(format!("/proc/{pid}/task"))?;
+    for (index, task) in tasks.enumerate() {
+        if index == MAX_TASKS {
+            return Ok(true);
+        }
+        let mut children = File::open(task?.path().join("children"))?;
+        if children.read(&mut [0])? != 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(all(unix, target_os = "linux"))]
 fn foreground_executable_basename(pid: libc::pid_t) -> Option<String> {
     std::fs::read_link(format!("/proc/{pid}/exe"))
         .ok()?
@@ -4833,3 +4859,7 @@ mod vivid_environment_tests {
         );
     }
 }
+
+#[cfg(all(test, target_os = "linux", feature = "wayland"))]
+#[path = "window_context/wayland_recovery.rs"]
+mod wayland_recovery;

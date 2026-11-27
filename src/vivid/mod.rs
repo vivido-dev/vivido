@@ -6543,8 +6543,10 @@ fn advance_audio_output(
 
 #[cfg(unix)]
 fn bind_local_listener() -> io::Result<(LocalListener, String, Option<TempDir>)> {
-    let directory = tempfile::Builder::new().prefix("vivido-vivid-1.5-").tempdir()?;
-    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))?;
+    let directory = tempfile::Builder::new()
+        .prefix("vivido-vivid-1.5-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
     let path = directory.path().join("control.sock");
     let listener = UnixListener::bind(&path)?;
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
@@ -6558,8 +6560,19 @@ fn bind_local_listener() -> io::Result<(LocalListener, String, Option<TempDir>)>
     Ok((listener, format!("tcp:{address}"), None))
 }
 
+#[cfg(unix)]
 fn accept_stream(listener: &LocalListener) -> io::Result<LocalStream> {
     listener.accept().map(|(stream, _)| stream)
+}
+
+#[cfg(windows)]
+use accept_loopback_tcp as accept_stream;
+
+#[cfg(any(windows, test))]
+fn accept_loopback_tcp(listener: &std::net::TcpListener) -> io::Result<std::net::TcpStream> {
+    let (stream, _) = listener.accept()?;
+    stream.set_nodelay(true)?;
+    Ok(stream)
 }
 
 #[cfg(unix)]
@@ -6624,6 +6637,7 @@ mod tests {
         vivid_sdk::Session::connect(test_config(service)).unwrap()
     }
 
+    mod loopback;
     mod overlay_refusal;
     mod overlay_resume;
     mod runtime;

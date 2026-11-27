@@ -144,6 +144,7 @@ impl SharedFrame {
 /// Asynchronous GPU screenshot readback.
 #[cfg(any(unix, windows))]
 pub struct ScreenshotReadback {
+    health: GpuHealth,
     receiver: Receiver<Result<Vec<u8>, String>>,
     /// Width in this value's coordinate system.
     pub width: u32,
@@ -1020,7 +1021,10 @@ impl SceneRenderer {
     /// renderers sharing this logical device. Independent devices are unaffected.
     /// It does not simulate physical device removal.
     /// Call only on the native renderer worker. Returns whether loss was observed.
-    #[cfg(all(feature = "test-util", feature = "gpu-sharing", target_os = "macos"))]
+    #[cfg(any(
+        all(feature = "test-util", feature = "gpu-sharing", target_os = "macos"),
+        all(test, target_os = "linux", feature = "wayland")
+    ))]
     pub fn destroy_gpu_device_for_test(&self) -> bool {
         self.device.destroy();
         let _ = self.device.poll(wgpu::PollType::Wait {
@@ -1080,6 +1084,7 @@ impl SceneRenderer {
         if !self.has_rendered_frame {
             return Err(ScreenshotError::NoPresentedFrame);
         }
+        self.gpu_health.check().map_err(|err| ScreenshotError::Device(err.to_string()))?;
 
         let PhysicalSize { width, height } = self.target_size;
         let (padded_bytes_per_row, buffer_size) = screenshot_layout(width, height)?;
@@ -1123,6 +1128,7 @@ impl SceneRenderer {
         });
 
         Ok(ScreenshotReadback {
+            health: self.gpu_health.clone(),
             receiver,
             width,
             height,
@@ -1145,6 +1151,10 @@ impl SceneRenderer {
         self.device
             .poll(wgpu::PollType::Poll)
             .map_err(|err| ScreenshotError::Device(err.to_string()))?;
+
+        // Mapping may have completed just before destruction. The original device
+        // remains authoritative even when this renderer has already been rebuilt.
+        readback.health.check().map_err(|err| ScreenshotError::Device(err.to_string()))?;
 
         match readback.receiver.try_recv() {
             Ok(Ok(bytes)) => Ok(Some(ScreenshotPixels {
@@ -1808,10 +1818,21 @@ mod tests {
             SceneRenderer::new(RenderSource::Offscreen, PhysicalSize::new(32, 16), false)
                 .expect("offscreen renderer");
         renderer.render(&Scene::new(), Color::BLACK).expect("first frame");
+        #[cfg(any(unix, windows))]
+        let capture = {
+            let capture = renderer.begin_screenshot().expect("start readback");
+            renderer.device.poll(wgpu::PollType::wait_indefinitely()).expect("complete mapping");
+            capture
+        };
         renderer.device.destroy();
         // `destroy` reports the loss only once the queue drains, and the first frame may still be
         // in flight; wait so the loss is known before the resize, as with a real device loss.
         let _ = renderer.device.poll(wgpu::PollType::wait_indefinitely());
+        #[cfg(any(unix, windows))]
+        {
+            assert!(renderer.begin_screenshot().is_err());
+            assert!(renderer.poll_screenshot(&capture).is_err());
+        }
 
         // This was the Windows crash: resizing used the lost device's invalid texture and
         // panicked in Texture::create_view before Display could enter renderer recovery.
@@ -1827,6 +1848,8 @@ mod tests {
             .expect("replace lost device");
         assert!(renderer.render(&Scene::new(), Color::BLACK).expect("recovered frame"));
         assert!(!renderer.gpu_failed());
+        #[cfg(any(unix, windows))]
+        assert!(renderer.poll_screenshot(&capture).is_err());
     }
 
     #[cfg(all(feature = "test-util", feature = "gpu-sharing", target_os = "macos"))]

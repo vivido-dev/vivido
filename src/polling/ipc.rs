@@ -704,14 +704,7 @@ fn spawn_connection(
     let writer_inner = Arc::downgrade(&inner);
     thread::spawn_named("IPC writer", move || {
         supervise_ipc_worker("IPC writer worker panicked", &writer_inner, true, || {
-            let mut writer = writer;
-            let _ = writer.set_write_timeout(Some(IPC_WRITE_TIMEOUT));
-            while let Ok(frame) = output_rx.recv() {
-                if writer.write_all(&frame.bytes).and_then(|()| writer.flush()).is_err() {
-                    let _ = writer.shutdown();
-                    break;
-                }
-            }
+            drain_ipc_output(writer, output_rx, IPC_WRITE_TIMEOUT);
         });
     });
 
@@ -727,6 +720,24 @@ fn spawn_connection(
         );
         let _ = event_proxy.send_event(Event::new(EventType::IpcDisconnect(connection_id), None));
     });
+}
+
+fn drain_ipc_output(
+    mut writer: LocalStream,
+    output: mpsc::Receiver<OutputFrame>,
+    timeout: Duration,
+) {
+    if writer.set_write_timeout(Some(timeout)).is_err() {
+        let _ = writer.shutdown();
+        return;
+    }
+    for frame in output {
+        if writer.write_all(&frame.bytes).and_then(|()| writer.flush()).is_err() {
+            // A partially written JSON line cannot be followed by another reply.
+            let _ = writer.shutdown();
+            break;
+        }
+    }
 }
 
 /// Retire one connection on ordinary return or panic, without retaining its output sender.
@@ -3493,6 +3504,45 @@ pub(crate) fn test_connection() -> (IpcConnection, mpsc::Receiver<OutputFrame>) 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stalled_ipc_writer_retires_its_partial_frame_and_preserves_peer() {
+        let (writer, mut stalled) = LocalStream::pair().unwrap();
+        stalled.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let (peer_writer, mut reader) = LocalStream::pair().unwrap();
+        let (output, queue) = mpsc::channel();
+        let (peer, peer_queue) = mpsc::channel();
+        // Larger than the native Unix or Windows pipe send buffer. Only the last
+        // byte can make this a complete line; the peer does not drain until retirement.
+        let mut frame = vec![b'x'; 8 * 1024 * 1024];
+        frame.push(b'\n');
+        output.send(OutputFrame { bytes: frame, _event_slot: None }).unwrap();
+        output.send(OutputFrame { bytes: b"next\n".to_vec(), _event_slot: None }).unwrap();
+        drop(output);
+        let (done, retired) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            drain_ipc_output(writer, queue, Duration::from_millis(50));
+            done.send(()).unwrap();
+        });
+        let healthy = std::thread::spawn(move || {
+            drain_ipc_output(peer_writer, peer_queue, Duration::from_secs(2));
+        });
+        for marker in [b"one\n", b"two\n"] {
+            peer.send(OutputFrame { bytes: marker.to_vec(), _event_slot: None }).unwrap();
+            let mut received = [0; 4];
+            reader.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            reader.read_exact(&mut received).unwrap();
+            assert_eq!(&received, marker);
+            if marker == b"one\n" {
+                retired.recv_timeout(Duration::from_secs(3)).unwrap();
+            }
+        }
+        drop(peer);
+        worker.join().unwrap();
+        healthy.join().unwrap();
+        let mut prefix = Vec::new();
+        stalled.read_to_end(&mut prefix).unwrap();
+        assert!(prefix.len() < 8 * 1024 * 1024 + 1 && !prefix.contains(&b'\n'));
+    }
 
     #[test]
     fn normal_reader_retirement_preserves_its_queued_protocol_error() {

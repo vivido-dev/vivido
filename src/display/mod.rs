@@ -517,10 +517,13 @@ impl Display {
 
     /// Destroys the renderer's logical device for native recovery checks.
     ///
-    /// Available only with explicit test utilities and GPU sharing on macOS.
+    /// Available to the macOS GPU-sharing test harness and Linux Wayland unit tests.
     /// Returns whether real WGPU loss notification was observed within five seconds.
     /// Call on the native worker; this does not simulate physical GPU removal.
-    #[cfg(all(feature = "test-util", feature = "gpu-sharing", target_os = "macos"))]
+    #[cfg(any(
+        all(feature = "test-util", feature = "gpu-sharing", target_os = "macos"),
+        all(test, target_os = "linux", feature = "wayland")
+    ))]
     pub fn destroy_gpu_device_for_test(&self) -> bool {
         self.scene_renderer.destroy_gpu_device_for_test()
     }
