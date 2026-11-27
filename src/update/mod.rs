@@ -684,12 +684,27 @@ fn download_and_verify(
     manifest: &UpdateManifest,
     cancel: &AtomicBool,
 ) -> Result<PathBuf, UpdateError> {
+    download_with_agent(
+        sink,
+        manifest,
+        cancel,
+        &http_agent(DOWNLOAD_TIMEOUT),
+        &std::env::temp_dir(),
+    )
+}
+
+fn download_with_agent(
+    sink: &EventSink,
+    manifest: &UpdateManifest,
+    cancel: &AtomicBool,
+    agent: &ureq::Agent,
+    temporary_root: &Path,
+) -> Result<PathBuf, UpdateError> {
     validate(manifest)?;
     if cancel.load(Ordering::Relaxed) {
         return Err(UpdateError::Cancelled);
     }
 
-    let agent = http_agent(DOWNLOAD_TIMEOUT);
     let mut response = agent
         .get(&manifest.asset.url)
         .call()
@@ -700,7 +715,7 @@ fn download_and_verify(
         .checked_add(1)
         .ok_or_else(|| UpdateError::invalid("asset size overflow"))?;
     let mut reader = response.body_mut().with_config().limit(read_limit).reader();
-    let temporary = tempfile::Builder::new().prefix("vivido-update-").tempdir()?;
+    let temporary = tempfile::Builder::new().prefix("vivido-update-").tempdir_in(temporary_root)?;
     let installer_path = temporary.path().join(&manifest.asset.name);
     let mut installer = File::create(&installer_path)?;
     let mut digest = Sha256::new();
@@ -908,6 +923,94 @@ mod tests {
 
     fn manifest() -> UpdateManifest {
         serde_json::from_str(VALID_MANIFEST).expect("valid manifest fixture")
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires Python 3, openssl, pkgutil and loopback TLS sockets"]
+    fn interrupted_https_download_cleans_staging_and_retries_native_verification() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+        use ureq::tls::{Certificate, RootCerts, TlsConfig};
+
+        let fixture = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let mut server = Command::new("python3")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/update_https.py"))
+            .arg(fixture.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(server.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        let port: u16 = line.trim().parse().expect("TLS fixture reported a loopback port");
+        let pem = fs::read(fixture.path().join("cert.pem")).unwrap();
+        let test_root = Certificate::from_pem(&pem).unwrap().to_owned();
+        let agent = ureq::Agent::config_builder()
+            .https_only(true)
+            .proxy(None)
+            .timeout_global(Some(Duration::from_secs(10)))
+            .tls_config(
+                TlsConfig::builder()
+                    .root_certs(RootCerts::Specific(Arc::new(vec![test_root])))
+                    .build(),
+            )
+            .build()
+            .new_agent();
+        let mut update = manifest();
+        update.asset.url = format!("https://127.0.0.1:{port}/fixture.pkg");
+        update.asset.name = "fixture.pkg".into();
+        update.asset.kind = "pkg".into();
+        update.asset.publisher = None;
+        update.asset.team_id = Some("FIXTURE123".into());
+        update.asset.bytes = 128 * 1024;
+        update.asset.sha256 = hex::encode(Sha256::digest(vec![b'v'; 128 * 1024]));
+        let (sink, events) = EventSink::headless();
+        let fetch =
+            || download_with_agent(&sink, &update, &AtomicBool::new(false), &agent, staging.path());
+
+        let first = thread::scope(|scope| {
+            let request = scope.spawn(fetch);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let half_written = fs::read_dir(staging.path()).unwrap().any(|entry| {
+                    entry
+                        .unwrap()
+                        .path()
+                        .join(&update.asset.name)
+                        .metadata()
+                        .is_ok_and(|file| file.len() == update.asset.bytes / 2)
+                });
+                if half_written {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "half of the installer did not reach staging");
+                thread::sleep(Duration::from_millis(10));
+            }
+            server.stdin.take().unwrap().write_all(b"cut\n").unwrap();
+            request.join().unwrap().unwrap_err()
+        });
+        match &first {
+            UpdateError::Io(_) => {},
+            UpdateError::Verification(reason) if reason.contains("size mismatch") => {},
+            _ => panic!("expected an interrupted body: {first}"),
+        }
+        for event in events.try_iter() {
+            assert!(
+                matches!(event.payload(), EventType::Update(UpdateEvent::Progress { downloaded, total, .. }) if downloaded < total)
+            );
+        }
+        assert_eq!(fs::read_dir(staging.path()).unwrap().count(), 0);
+
+        let second = fetch().unwrap_err();
+        assert!(
+            matches!(&second, UpdateError::Verification(message) if message.contains("pkgutil rejected")),
+            "{second}"
+        );
+        assert!(events.try_iter().any(|event| matches!(event.payload(), EventType::Update(UpdateEvent::Progress { downloaded, total, .. }) if *downloaded == update.asset.bytes && downloaded == total)));
+        assert_eq!(fs::read_dir(staging.path()).unwrap().count(), 0);
+        assert!(server.wait().unwrap().success());
     }
 
     #[test]
