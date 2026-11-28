@@ -1586,6 +1586,12 @@ fn shareable_offscreen_device(
 /// and some (NVIDIA's) open `$DISPLAY` while doing so; a stale forwarded X display costs seconds
 /// per attempt. Adapters are still requested afresh, so device-loss recovery gets a new device.
 fn offscreen_device() -> Result<(wgpu::Device, wgpu::Queue), Error> {
+    // Embedded Windows panes need the same DX12 default as native windows when sharing
+    // is enabled. Explicit backend overrides still allow the embedder's readback path.
+    #[cfg(all(windows, feature = "gpu-sharing"))]
+    static INSTANCE: LazyLock<wgpu::Instance> =
+        LazyLock::new(|| create_window_render_context().instance);
+    #[cfg(not(all(windows, feature = "gpu-sharing")))]
     static INSTANCE: LazyLock<wgpu::Instance> = LazyLock::new(wgpu::Instance::default);
     let instance = &*INSTANCE;
 

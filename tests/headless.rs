@@ -1517,20 +1517,74 @@ read -r finish
     assert!(session.msg(&["get-text", "--window-id", "1"]).contains("LAST_ROW"));
 }
 
+/// The Windows editor opens in a separate PTY and owns the exported document.
+#[cfg(windows)]
+#[test]
+#[ignore = "spawns processes and needs a wgpu adapter"]
+fn windows_export_scrollback_opens_an_editor_and_retires_the_document() {
+    let dir = tempfile::tempdir().unwrap();
+    let result = dir.path().join("editor-path");
+    let session = Session::start_with_env(
+        "windows-export-scrollback",
+        &[
+            "powershell.exe".into(),
+            "-NoProfile".into(),
+            "-Command".into(),
+            "Write-Output FIRST_ROW; 1..45 | ForEach-Object { 'filler' }; Write-Output LAST_ROW; [Console]::ReadLine() | Out-Null".into(),
+        ],
+        &[
+            ("VISUAL", "powershell.exe -NoProfile -Command &([scriptblock]::Create($env:VIVIDO_TEST_EDITOR_SCRIPT))"),
+            ("VIVIDO_TEST_EDITOR_SCRIPT", "[IO.File]::WriteAllText($env:RESULT_PATH, $args[0]); Write-Output EDITOR_READY; [Console]::ReadLine() | Out-Null"),
+            ("RESULT_PATH", result.to_str().unwrap()),
+        ],
+    );
+    session.msg(&["wait", "text", "LAST_ROW", "--window-id", "1"]);
+    assert!(!session.msg(&["get-text", "--window-id", "1"]).contains("FIRST_ROW"));
+    session.msg(&[
+        "config",
+        r#"keyboard.bindings=[{key="E",mods="Control|Shift",action="ExportScrollback"}]"#,
+    ]);
+    session.msg(&["key", "E", "--mods", "Ctrl,Shift", "--route", "ui", "--window-id", "1"]);
+    session.msg(&["wait", "text", "EDITOR_READY", "--window-id", "2"]);
+    let path = PathBuf::from(fs::read_to_string(result).unwrap());
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.starts_with("FIRST_ROW\n"), "missing scrolled-out row");
+    assert!(text.contains("LAST_ROW"));
+    session.msg(&["key", "Enter", "--window-id", "2"]);
+    let deadline = Instant::now() + READY_TIMEOUT;
+    while path.exists() {
+        assert!(Instant::now() < deadline, "document survived the editor window");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(session.msg(&["get-text", "--window-id", "1"]).contains("LAST_ROW"));
+}
+
 /// A reporting TUI receives ordinary buttons and a deliberate link action exactly once.
-#[cfg(unix)]
 #[test]
 #[ignore = "spawns processes and needs a wgpu adapter"]
 fn reporting_application_can_yield_one_link_click() {
+    #[cfg(unix)]
     let dir = tempfile::tempdir_in("/tmp").unwrap();
+    #[cfg(windows)]
+    let dir = tempfile::tempdir().unwrap();
     let capture = dir.path().join("input");
+    #[cfg(unix)]
     let script = r#"stty raw -echo
 printf '\033[2J\033[H\033]8;;fixture:target\007LINK\033]8;;\007\033[?1000h\033[?1006h'
-exec cat > "$CAPTURE""#;
+exec cat > "$VIVIDO_TEST_LINK_CAPTURE""#;
+    #[cfg(unix)]
+    let program = ["/bin/sh".into(), "-c".into(), script.into()];
+    #[cfg(windows)]
+    let program = [
+        env::current_exe().unwrap().into_os_string().into_string().unwrap(),
+        "--exact".into(),
+        "windows_link_input_child".into(),
+        "--nocapture".into(),
+    ];
     let session = Session::start_with_env(
         "hint-click",
-        &["/bin/sh".into(), "-c".into(), script.into()],
-        &[("CAPTURE", capture.to_str().unwrap())],
+        &program,
+        &[("VIVIDO_TEST_LINK_CAPTURE", capture.to_str().unwrap())],
     );
     session.msg(&["wait", "text", "LINK"]);
     session.msg(&[
@@ -1570,6 +1624,29 @@ exec cat > "$CAPTURE""#;
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_link_input_child() {
+    use std::io::{Read, Write};
+    use windows_sys::Win32::System::Console::{
+        ENABLE_VIRTUAL_TERMINAL_INPUT, GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
+    };
+
+    let Some(path) = env::var_os("VIVIDO_TEST_LINK_CAPTURE") else { return };
+    let mut capture = fs::File::create(path).unwrap();
+    // SAFETY: this child owns its test pseudoconsole. Raw VT input is used only in this process.
+    let configured =
+        unsafe { SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), ENABLE_VIRTUAL_TERMINAL_INPUT) };
+    assert_ne!(configured, 0);
+    let mut output = std::io::stdout().lock();
+    output
+        .write_all(b"\x1b[2J\x1b[H\x1b]8;;fixture:target\x07LINK\x1b]8;;\x07\x1b[?1000h\x1b[?1006h")
+        .unwrap();
+    output.flush().unwrap();
+    drop(output);
+    std::io::copy(&mut std::io::stdin().lock().take(4096), &mut capture).unwrap();
 }
 
 #[cfg(unix)]

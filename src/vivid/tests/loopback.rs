@@ -10,6 +10,44 @@ fn accepted_tcp_control_stream_disables_nagle() {
     assert!(accept_loopback_tcp(&listener).unwrap().nodelay().unwrap());
 }
 
+#[cfg(windows)]
+#[test]
+#[ignore = "measures authenticated queries on the native Windows presenter"]
+fn windows_authenticated_tcp_surface_query_latency() {
+    use super::{VividService, grid_surface, test_config, test_geometry};
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    let service = VividService::start_with_wake(test_geometry(), Arc::new(|_| {})).unwrap();
+    assert!(service.control_endpoint().starts_with("tcp:127.0.0.1:"));
+    let connect_owner = || {
+        let mut producer = vivid_sdk::Session::connect(test_config(&service)).unwrap();
+        let surface = grid_surface(&mut producer, 9);
+        (producer, surface)
+    };
+    let (first, a) = connect_owner();
+    let (peer, b) = connect_owner();
+    let mut times = Vec::with_capacity(400);
+    for _ in 0..200 {
+        for (producer, surface) in [(&first, &a), (&peer, &b)] {
+            let start = Instant::now();
+            producer.query_surface(surface).unwrap();
+            times.push(start.elapsed().as_micros());
+        }
+    }
+    first.close().unwrap();
+    peer.query_surface(&b).unwrap();
+    peer.close().unwrap();
+    times.sort_unstable();
+    eprintln!(
+        "Windows TCP authenticated queries={} p50={}us p95={}us max={}us",
+        times.len(),
+        times[199],
+        times[379],
+        times[399]
+    );
+}
+
 #[cfg(unix)]
 #[test]
 #[ignore = "measures loopback TCP transport to the native Unix Vivido presenter"]
