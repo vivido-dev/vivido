@@ -347,17 +347,17 @@ struct GpuHealth {
 impl GpuHealth {
     fn monitor(device: &wgpu::Device) -> Self {
         let health = Self::default();
-        let errors = health.clone();
-        device.on_uncaptured_error(Arc::new(move |error| errors.record(error.to_string())));
-        let loss = health.clone();
+        // The Linux submitter owns a queue until shutdown. Device callbacks
+        // retain only the failure cell, so the last renderer can close its sender.
+        let errors = health.failure.clone();
+        device.on_uncaptured_error(Arc::new(move |error| {
+            errors.lock().get_or_insert_with(|| error.to_string());
+        }));
+        let loss = health.failure.clone();
         device.set_device_lost_callback(move |reason, message| {
-            loss.record(format!("device lost ({reason:?}): {message}"));
+            loss.lock().get_or_insert_with(|| format!("device lost ({reason:?}): {message}"));
         });
         health
-    }
-
-    fn record(&self, error: String) {
-        self.failure.lock().get_or_insert(error);
     }
 
     fn failed(&self) -> bool {

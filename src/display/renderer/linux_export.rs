@@ -13,17 +13,34 @@ use super::{SceneRenderer, ScreenshotError};
 
 /// One submitter per logical device. Every queued job already holds two bounded
 /// allocation permits. A blocked driver cannot hold the native terminal worker.
-pub(super) struct Submitter(mpsc::Sender<Box<dyn FnOnce() + Send>>);
+pub(super) struct Submitter {
+    jobs: mpsc::Sender<Box<dyn FnOnce() + Send>>,
+    #[cfg(test)]
+    worker: std::sync::Weak<()>,
+}
 
 impl Submitter {
-    fn new() -> io::Result<Self> {
-        let (send, receive) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
+    fn new(queue: wgpu::Queue) -> io::Result<Self> {
+        let (jobs, receive) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        #[cfg(test)]
+        let running = Arc::new(());
+        #[cfg(test)]
+        let worker = Arc::downgrade(&running);
         std::thread::Builder::new().name("vivido-dmabuf-submit".into()).spawn(move || {
             for submit in receive {
                 submit();
             }
+            // WGPU waits for prior device work on its final queue drop. Keep that
+            // drop off the PTY even when every unsubmitted export was cancelled.
+            drop(queue);
+            #[cfg(test)]
+            drop(running);
         })?;
-        Ok(Self(send))
+        Ok(Self {
+            jobs,
+            #[cfg(test)]
+            worker,
+        })
     }
 }
 
@@ -75,6 +92,9 @@ fn wait_for_queue(
     device: &wgpu::Device,
     cancelled: impl Fn() -> bool,
 ) -> bool {
+    if cancelled() {
+        return false;
+    }
     let (notify, ready) = mpsc::sync_channel(1);
     queue.on_submitted_work_done(move || {
         let _ = notify.send(());
@@ -117,14 +137,22 @@ impl SceneRenderer {
             return Err(ScreenshotError::NoPresentedFrame);
         }
         self.gpu_health.check().map_err(|error| ScreenshotError::Device(error.to_string()))?;
-        match self.export_dmabuf(pool) {
+        match self.export_dmabuf(
+            pool,
+            #[cfg(test)]
+            None,
+        ) {
             Ok(frame) => Ok(Some(frame)),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
             Err(error) => Err(ScreenshotError::Readback(error.to_string())),
         }
     }
 
-    fn export_dmabuf(&self, pool: &dmabuf::Pool) -> io::Result<(FrameKey, Pending)> {
+    fn export_dmabuf(
+        &self,
+        pool: &dmabuf::Pool,
+        #[cfg(test)] hold_after_copy: Option<tests::HoldAfterCopy>,
+    ) -> io::Result<(FrameKey, Pending)> {
         let unavailable =
             || io::Error::new(io::ErrorKind::Unsupported, "Vulkan device unavailable");
         // SAFETY: all native handles come from this renderer. The cloned WGPU device keeps
@@ -197,12 +225,13 @@ impl SceneRenderer {
         let submitter = self
             .gpu_health
             .submitter
-            .get_or_init(Submitter::new)
+            .get_or_init(|| Submitter::new(self.queue.clone()))
             .as_ref()
             .map_err(|error| io::Error::other(error.to_string()))?;
         let deadline = ticket.deadline();
         let signal = image.signal_semaphore();
         let key = image.key().clone();
+        let generation = key.clone();
         let commands = [transition.finish(), copy.finish()];
         let mut source = self.queued_source.borrow_mut();
         let queued = source.upgrade().unwrap_or_default();
@@ -219,23 +248,33 @@ impl SceneRenderer {
         let device = self.device.clone();
         let health = self.gpu_health.clone();
         let schedule = |complete: Box<dyn FnOnce() + Send>| {
-            let _ = submitter.0.send(Box::new(move || {
+            let _ = submitter.jobs.send(Box::new(move || {
                 // Submitting to a busy software driver can hold WGPU's resource locks
                 // until older work finishes. Poll without these locks before submitting,
                 // so closing a pane cannot block on an unrelated pending GPU command.
-                if !wait_for_queue(&queue, &device, || {
-                    health.failed() || Instant::now() >= deadline
-                }) {
-                    return;
-                }
+                let cancelled =
+                    || generation.is_revoked() || health.failed() || Instant::now() >= deadline;
                 // SAFETY: only WGPU submits to this queue. The native queue wrapper
                 // stages a signal after our copy and never directly submits commands.
-                let Some(native) = (unsafe { queue.as_hal::<Vulkan>() }) else {
+                let native = wait_for_queue(&queue, &device, cancelled)
+                    .then(|| unsafe { queue.as_hal::<Vulkan>() })
+                    .flatten();
+                let Some(native) = native.filter(|_| !cancelled()) else {
+                    // The recorded copy has never run. Return its image permit before
+                    // dropping displaced source caches, whose driver cleanup can wait
+                    // on earlier rendering even though this export was cancelled.
+                    drop(commands);
+                    drop(complete);
+                    drop(generation);
                     return;
                 };
                 queue.submit(commands);
                 // Later render passes can now reuse this target in queue order.
                 drop(queued);
+                #[cfg(test)]
+                if let Some(hold) = hold_after_copy {
+                    hold.submit(&queue);
+                }
                 // Any concurrent submit consuming this signal is ordered after our release.
                 native.add_signal_semaphore(signal, None);
                 let marker = queue.submit([]);
@@ -293,11 +332,23 @@ mod tests {
         assert_eq!(count.load(Ordering::SeqCst), 33);
     }
 
-    // The test submits one deliberately held command immediately before the real export.
-    // Its host watchdog always signals the event, including during assertion unwinding.
+    // The watchdog signals this Vulkan event, including during assertion unwinding.
     struct HeldQueue {
         device: wgpu::Device,
         event: vk::Event,
+    }
+
+    pub(super) struct HoldAfterCopy {
+        gate: Arc<HeldQueue>,
+        copied: mpsc::SyncSender<()>,
+    }
+
+    impl HoldAfterCopy {
+        pub(super) fn submit(self, queue: &wgpu::Queue) {
+            // The production copy has already been submitted. Hold its release marker.
+            self.copied.send(()).unwrap();
+            self.gate.submit(queue);
+        }
     }
 
     impl HeldQueue {
@@ -355,6 +406,20 @@ mod tests {
 
     #[test]
     fn linux_dmabuf_export_retires_after_terminal_closes() {
+        qualify_revocation(true, true);
+    }
+
+    #[test]
+    fn linux_dmabuf_export_cancels_before_submission() {
+        qualify_revocation(false, false);
+    }
+
+    #[test]
+    fn linux_dmabuf_export_reclaims_unsubmitted_image_on_close() {
+        qualify_revocation(false, true);
+    }
+
+    fn qualify_revocation(after_copy: bool, close_before_revoke: bool) {
         let _guard = super::super::gpu_test_lock();
         let required = std::env::var_os("VIVIDO_REQUIRE_DMABUF").is_some();
         if super::super::offscreen_device().is_err() {
@@ -372,7 +437,7 @@ mod tests {
             Err(ScreenshotError::NoPresentedFrame)
         ));
         assert!(renderer.render(&Scene::new(), Color::from_rgb8(11, 22, 33)).unwrap());
-        let (key, pending) = match renderer.export_dmabuf(&pool) {
+        let (key, pending) = match renderer.export_dmabuf(&pool, None) {
             Ok(frame) => frame,
             Err(error) if !required && error.kind() == io::ErrorKind::Unsupported => {
                 eprintln!("Skipping DMA-BUF export: {error}");
@@ -381,12 +446,13 @@ mod tests {
             Err(error) => panic!("completed terminal frame export failed: {error}"),
         };
         drop((key, pending));
+        let worker = renderer.gpu_health.submitter.get().unwrap().as_ref().unwrap().worker.clone();
         let deadline = Instant::now() + Duration::from_secs(5);
         while budget.allocated() != 0 {
             assert!(Instant::now() < deadline, "warm-up export did not retire");
             std::thread::sleep(Duration::from_millis(2));
         }
-        let gate = HeldQueue::new(&renderer.device);
+        let gate = Arc::new(HeldQueue::new(&renderer.device));
         let held = peer.reserve_texture().unwrap();
         std::thread::scope(|scope| {
             let (release, receiver) = std::sync::mpsc::channel();
@@ -397,9 +463,16 @@ mod tests {
                 requested
             });
 
-            gate.submit(&renderer.queue);
-
-            let (key, mut pending) = renderer.begin_linux_shared_frame(&pool).unwrap().unwrap();
+            let (key, mut pending) = if after_copy {
+                let (copied, observed) = mpsc::sync_channel(1);
+                let hold = HoldAfterCopy { gate: gate.clone(), copied };
+                let frame = renderer.export_dmabuf(&pool, Some(hold)).unwrap();
+                observed.recv_timeout(Duration::from_secs(3)).expect("producer submitted the copy");
+                frame
+            } else {
+                gate.submit(&renderer.queue);
+                renderer.begin_linux_shared_frame(&pool).unwrap().unwrap()
+            };
             let format = vk::Format::R8G8B8A8_UNORM;
             assert!(pending.matches_image(&pool, &key, 4, 2, format));
             assert!(!pending.matches_image(&peer, &key, 4, 2, format));
@@ -422,18 +495,43 @@ mod tests {
 
             assert!(renderer.begin_linux_shared_frame(&pool).unwrap().is_none());
 
+            let mut live_renderer = Some(renderer);
+            if close_before_revoke {
+                drop(live_renderer.take());
+            }
             pool.revoke();
             assert!(!pending.matches_image(&pool, &key, 4, 2, format));
+            assert!(key.is_revoked() && !held.is_revoked());
 
-            drop((pending, key, renderer));
+            drop((pending, key));
 
-            assert_eq!(budget.allocated(), 3, "in-flight textures lost their charges");
+            if after_copy {
+                assert_eq!(budget.allocated(), 3, "submitted export lost its charges");
+            } else {
+                // A live renderer still owns its source caches. If it has already
+                // closed, the driver may retain those caches (and their one charge)
+                // until earlier rendering completes. Neither case needs the DMA-BUF.
+                let allowed = if close_before_revoke { 2 } else { 1 };
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while budget.allocated() > allowed {
+                    assert!(Instant::now() < deadline, "unsubmitted export kept its charges");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                let replacement = dmabuf::Pool::new(1, budget.clone()).unwrap();
+                let next = replacement.reserve_texture().expect("revocation returned capacity");
+                assert!(!next.is_revoked() && !held.is_revoked());
+                drop(next);
+            }
             release.send(()).unwrap();
             assert!(watchdog.join().unwrap(), "terminal export blocked on the producer GPU");
+            drop(live_renderer);
         });
         let deadline = Instant::now() + Duration::from_secs(5);
-        while budget.allocated() > 1 {
-            assert!(Instant::now() < deadline, "producer image survived queue completion");
+        while budget.allocated() > 1 || worker.strong_count() != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "producer export or its queue worker survived teardown"
+            );
             std::thread::sleep(Duration::from_millis(2));
         }
         drop(held);

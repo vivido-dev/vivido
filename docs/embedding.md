@@ -85,7 +85,9 @@ keeps its source immutable if a new terminal frame draws before submission.
 A full pool yields `Ok(None)`. Hosts can fall
 back to `begin_screenshot` when the Vulkan driver cannot export the frame.
 Revoke the generation when hiding, resizing or replacing its terminal, and
-when `gpu_renderer_generation` changes or reports device loss. Vivido
+when `gpu_renderer_generation` changes or reports device loss. A worker waiting
+to submit a revoked frame discards its DMA-BUF. If the terminal has closed,
+its source slot remains charged until the driver releases displaced resources. Vivido
 retains submitted resources through queue completion even if the host drops the
 ticket or closes the terminal first.
 
