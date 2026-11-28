@@ -395,7 +395,7 @@ impl SharedRenderState {
 
         let renderer = create_renderer(device)?;
         #[cfg(all(feature = "gpu-sharing", target_os = "linux"))]
-        let renderer = CachedRenderer::new(renderer, self.health_for(device_id));
+        let renderer = CachedRenderer::new(renderer);
         let renderer = Rc::new(RefCell::new(renderer));
         self.renderers[device_id] = Some(Rc::clone(&renderer));
         Ok(renderer)
@@ -439,7 +439,7 @@ fn offscreen_render_context() -> Result<Rc<OffscreenContext>, Error> {
         let health = GpuHealth::monitor(&device);
         let renderer = create_renderer(&device).map_err(Error::CreateRenderer)?;
         #[cfg(all(feature = "gpu-sharing", target_os = "linux"))]
-        let renderer = CachedRenderer::new(renderer, health.clone());
+        let renderer = CachedRenderer::new(renderer);
         let renderer = Rc::new(RefCell::new(renderer));
         let context = Rc::new(OffscreenContext { device, queue, renderer, health });
         *slot = Rc::downgrade(&context);
@@ -609,8 +609,8 @@ impl SceneRenderer {
         let max_surface_dimension = device.limits().max_texture_dimension_2d.min(8192);
         let media = VividMediaRenderer::new(&device);
         #[cfg(all(feature = "gpu-sharing", target_os = "linux"))]
-        let media = CachedMedia::new(media, gpu_health.clone());
-        let render_target = create_pane_target(&device, target_size, &gpu_health);
+        let media = CachedMedia::new(media);
+        let render_target = create_pane_target(&device, target_size);
         gpu_health.check()?;
 
         let overlay_health = gpu_health.clone();
@@ -716,7 +716,7 @@ impl SceneRenderer {
         {
             *self.queued_source.get_mut() = std::sync::Weak::new();
         }
-        self.render_target = create_pane_target(&self.device, size, &self.gpu_health);
+        self.render_target = create_pane_target(&self.device, size);
         self.target_size = size;
         self.valid_target = !self.gpu_health.failed();
     }
@@ -944,8 +944,7 @@ impl SceneRenderer {
         // source immutable; Vello repaints the full next target from the new scene.
         #[cfg(all(feature = "gpu-sharing", target_os = "linux"))]
         if self.queued_source.get_mut().strong_count() != 0 {
-            self.render_target =
-                create_pane_target(&self.device, self.target_size, &self.gpu_health);
+            self.render_target = create_pane_target(&self.device, self.target_size);
             *self.queued_source.get_mut() = std::sync::Weak::new();
             self.has_rendered_frame = false;
         }
@@ -1658,15 +1657,11 @@ fn reconfigure_surface(
     context.configure_surface(surface);
 }
 
-fn create_pane_target(
-    device: &wgpu::Device,
-    size: PhysicalSize<u32>,
-    _health: &GpuHealth,
-) -> OwnedTarget {
+fn create_pane_target(device: &wgpu::Device, size: PhysicalSize<u32>) -> OwnedTarget {
     let (texture, view) = create_render_target(device, size.width, size.height);
     let target = PaneTarget { texture, view };
     #[cfg(all(feature = "gpu-sharing", target_os = "linux"))]
-    let target = OwnedTarget::new(target, _health.clone());
+    let target = OwnedTarget::new(target);
     target
 }
 

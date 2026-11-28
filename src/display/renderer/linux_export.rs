@@ -1,5 +1,6 @@
 //! Export the finished Vello target, accounting for GPU work even after a pane closes.
 
+use std::cell::OnceCell;
 use std::io;
 use std::sync::Arc;
 use std::sync::mpsc;
@@ -26,16 +27,22 @@ impl Submitter {
     }
 }
 
-/// Mesa may wait during Vulkan object destruction. Retire pipeline and image
-/// owners on the submitter for the same device.
+// The resource stays in the renderer while it is live. When the renderer drops
+// it during an export, the last export pin destroys it before returning its quota.
+type ExportPin<T> = Arc<parking_lot::Mutex<Option<Box<T>>>>;
+
 pub(super) struct DeviceResource<T: Send + 'static> {
     value: Option<T>,
-    health: super::GpuHealth,
+    pins: OnceCell<ExportPin<T>>,
 }
 
 impl<T: Send + 'static> DeviceResource<T> {
-    pub(super) fn new(value: T, health: super::GpuHealth) -> Self {
-        Self { value: Some(value), health }
+    pub(super) fn new(value: T) -> Self {
+        Self { value: Some(value), pins: OnceCell::new() }
+    }
+
+    fn retain_for_export(&self) -> ExportPin<T> {
+        self.pins.get_or_init(|| Arc::new(parking_lot::Mutex::new(None))).clone()
     }
 }
 
@@ -52,9 +59,47 @@ impl<T: Send + 'static> std::ops::DerefMut for DeviceResource<T> {
 }
 impl<T: Send + 'static> Drop for DeviceResource<T> {
     fn drop(&mut self) {
-        if let Some(Ok(worker)) = self.health.submitter.get() {
-            let value = self.value.take();
-            let _ = worker.0.send(Box::new(move || drop(value)));
+        if let Some(active) = self.pins.get()
+            && Arc::strong_count(active) > 1
+        {
+            *active.lock() = self.value.take().map(Box::new);
+        }
+    }
+}
+
+// Poll without holding WGPU resource locks while a driver processes prior work.
+// A callback only notifies the submitter; the polling GUI/PTY thread never has
+// to call the driver to export a fence or destroy a displaced source texture.
+fn wait_for_queue(
+    queue: &wgpu::Queue,
+    device: &wgpu::Device,
+    cancelled: impl Fn() -> bool,
+) -> bool {
+    let (notify, ready) = mpsc::sync_channel(1);
+    queue.on_submitted_work_done(move || {
+        let _ = notify.send(());
+    });
+    loop {
+        if cancelled() {
+            return false;
+        }
+        let status = device.poll(wgpu::PollType::Poll);
+        if matches!(status, Ok(wgpu::PollStatus::QueueEmpty)) || ready.try_recv().is_ok() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn wait_for_submission(device: &wgpu::Device, marker: wgpu::SubmissionIndex) -> bool {
+    loop {
+        match device.poll(wgpu::PollType::Wait {
+            submission_index: Some(marker.clone()),
+            timeout: Some(Duration::ZERO),
+        }) {
+            Ok(_) => return true,
+            Err(wgpu::PollError::WrongSubmissionIndex(_, _)) => return false,
+            Err(wgpu::PollError::Timeout) => std::thread::sleep(Duration::from_millis(2)),
         }
     }
 }
@@ -163,6 +208,13 @@ impl SceneRenderer {
         let queued = source.upgrade().unwrap_or_default();
         *source = Arc::downgrade(&queued);
         drop(source);
+        // Fields drop in order: retire any displaced resources before the source slot.
+        let retained = (
+            self.renderer.borrow().retain_for_export(),
+            self.media.retain_for_export(),
+            self.render_target.retain_for_export(),
+            source_charge,
+        );
         let queue = self.queue.clone();
         let device = self.device.clone();
         let health = self.gpu_health.clone();
@@ -171,19 +223,10 @@ impl SceneRenderer {
                 // Submitting to a busy software driver can hold WGPU's resource locks
                 // until older work finishes. Poll without these locks before submitting,
                 // so closing a pane cannot block on an unrelated pending GPU command.
-                let (notify, ready) = mpsc::sync_channel(1);
-                queue.on_submitted_work_done(move || {
-                    let _ = notify.send(());
-                });
-                loop {
-                    if health.failed() || Instant::now() >= deadline {
-                        return;
-                    }
-                    let _ = device.poll(wgpu::PollType::Poll);
-                    if ready.try_recv().is_ok() {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(2));
+                if !wait_for_queue(&queue, &device, || {
+                    health.failed() || Instant::now() >= deadline
+                }) {
+                    return;
                 }
                 // SAFETY: only WGPU submits to this queue. The native queue wrapper
                 // stages a signal after our copy and never directly submits commands.
@@ -195,16 +238,18 @@ impl SceneRenderer {
                 drop(queued);
                 // Any concurrent submit consuming this signal is ordered after our release.
                 native.add_signal_semaphore(signal, None);
-                queue.submit([]);
+                let marker = queue.submit([]);
                 let signaled = !native.remove_signal_semaphore(signal);
-                queue.on_submitted_work_done(move || {
+                if wait_for_submission(&device, marker) {
                     if signaled && !health.failed() {
                         complete();
                     }
-                    drop(source_charge);
-                });
-                // Drive callbacks even after the terminal is hidden or destroyed.
-                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                } else {
+                    // Even a rejected marker can follow an accepted copy or a concurrent
+                    // submit which consumed the signal. Retire all earlier work on failure.
+                    wait_for_queue(&queue, &device, || false);
+                }
+                drop(retained);
             }));
         };
         // SAFETY: schedule retains the image through the copy, external release and signal,
@@ -221,6 +266,32 @@ mod tests {
     use crate::display::window::RenderSource;
     use vello::{Scene, peniko::Color};
     use winit::dpi::PhysicalSize;
+
+    #[test]
+    fn only_exported_resources_wait_for_their_last_pin() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountDrops(Arc<AtomicUsize>);
+        impl Drop for CountDrops {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let count = Arc::new(AtomicUsize::new(0));
+        let source = DeviceResource::new(CountDrops(count.clone()));
+        let first = source.retain_for_export();
+        let second = source.retain_for_export();
+        drop(source);
+        for _ in 0..32 {
+            drop(DeviceResource::new(CountDrops(count.clone())));
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 32);
+        drop(first);
+        assert_eq!(count.load(Ordering::SeqCst), 32);
+        drop(second);
+        assert_eq!(count.load(Ordering::SeqCst), 33);
+    }
 
     // The test submits one deliberately held command immediately before the real export.
     // Its host watchdog always signals the event, including during assertion unwinding.
