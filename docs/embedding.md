@@ -75,6 +75,20 @@ until producer and consumer retirement. Pool `allocated()` includes idle slots,
 while `retained()` counts active leases.
 See the SDK's experimental GPU-sharing contract before integrating this API.
 
+On Linux, `gpu-sharing` adds `display.begin_linux_shared_frame(&pool)` for
+offscreen Vulkan terminals. It copies the entire rendered RGBA8 frame into a
+dedicated DMA-BUF and returns its allocation key and a pollable acquire ticket.
+Keep one `vivid_sdk::gpu_share::dmabuf::Pool` per terminal generation and share
+the host budget across panes. An export reserves two slots for the source
+texture and its DMA-BUF. Vivido submits the copy off the terminal thread and
+keeps its source immutable if a new terminal frame draws before submission.
+A full pool yields `Ok(None)`. Hosts can fall
+back to `begin_screenshot` when the Vulkan driver cannot export the frame.
+Revoke the generation when hiding, resizing or replacing its terminal, and
+when `gpu_renderer_generation` changes or reports device loss. Vivido
+retains submitted resources through queue completion even if the host drops the
+ticket or closes the terminal first.
+
 With both `test-util` and `gpu-sharing` on macOS,
 `display.destroy_gpu_device_for_test` destroys its actual logical WGPU device and
 waits at most five seconds for loss notification. It runs only on the native

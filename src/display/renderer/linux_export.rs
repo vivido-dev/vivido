@@ -1,0 +1,371 @@
+//! Export the finished Vello target, accounting for GPU work even after a pane closes.
+
+use std::io;
+use std::sync::Arc;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use vivid_sdk::gpu_share::dmabuf::{self, FrameKey, Pending, vk};
+use wgpu::hal::api::Vulkan;
+
+use super::{SceneRenderer, ScreenshotError};
+
+/// One submitter per logical device. Every queued job already holds two bounded
+/// allocation permits. A blocked driver cannot hold the native terminal worker.
+pub(super) struct Submitter(mpsc::Sender<Box<dyn FnOnce() + Send>>);
+
+impl Submitter {
+    fn new() -> io::Result<Self> {
+        let (send, receive) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        std::thread::Builder::new().name("vivido-dmabuf-submit".into()).spawn(move || {
+            for submit in receive {
+                submit();
+            }
+        })?;
+        Ok(Self(send))
+    }
+}
+
+/// Mesa may wait during Vulkan object destruction. Retire pipeline and image
+/// owners on the submitter for the same device.
+pub(super) struct DeviceResource<T: Send + 'static> {
+    value: Option<T>,
+    health: super::GpuHealth,
+}
+
+impl<T: Send + 'static> DeviceResource<T> {
+    pub(super) fn new(value: T, health: super::GpuHealth) -> Self {
+        Self { value: Some(value), health }
+    }
+}
+
+impl<T: Send + 'static> std::ops::Deref for DeviceResource<T> {
+    type Target = T;
+    fn deref(&self) -> &Self::Target {
+        self.value.as_ref().expect("live resource")
+    }
+}
+impl<T: Send + 'static> std::ops::DerefMut for DeviceResource<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.value.as_mut().expect("live resource")
+    }
+}
+impl<T: Send + 'static> Drop for DeviceResource<T> {
+    fn drop(&mut self) {
+        if let Some(Ok(worker)) = self.health.submitter.get() {
+            let value = self.value.take();
+            let _ = worker.0.send(Box::new(move || drop(value)));
+        }
+    }
+}
+
+impl SceneRenderer {
+    /// Enqueues a complete terminal-frame export. A full pool yields `None`.
+    ///
+    /// # Errors
+    /// Returns an error for an absent frame, an unsupported device or a failed export.
+    pub fn begin_linux_shared_frame(
+        &self,
+        pool: &dmabuf::Pool,
+    ) -> Result<Option<(FrameKey, Pending)>, ScreenshotError> {
+        if !self.has_rendered_frame {
+            return Err(ScreenshotError::NoPresentedFrame);
+        }
+        self.gpu_health.check().map_err(|error| ScreenshotError::Device(error.to_string()))?;
+        match self.export_dmabuf(pool) {
+            Ok(frame) => Ok(Some(frame)),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
+            Err(error) => Err(ScreenshotError::Readback(error.to_string())),
+        }
+    }
+
+    fn export_dmabuf(&self, pool: &dmabuf::Pool) -> io::Result<(FrameKey, Pending)> {
+        let unavailable =
+            || io::Error::new(io::ErrorKind::Unsupported, "Vulkan device unavailable");
+        // SAFETY: all native handles come from this renderer. The cloned WGPU device keeps
+        // the instance and logical device alive through destruction of the external image.
+        let native = unsafe { self.device.as_hal::<Vulkan>() }.ok_or_else(unavailable)?;
+        // SAFETY: the Vulkan HAL supplies the live instance, physical device and enabled extensions.
+        let device = unsafe {
+            dmabuf::Device::borrow(
+                native.shared_instance().raw_instance(),
+                native.raw_physical_device(),
+                native.raw_device(),
+                native.enabled_device_extensions(),
+            )
+        }?;
+        let width = self.render_target.texture.width();
+        let height = self.render_target.texture.height();
+        let source_charge = pool.reserve_texture()?;
+        let (image, ticket) = pool.allocate(&device, width, height, vk::Format::R8G8B8A8_UNORM)?;
+        // SAFETY: this WGPU device owns the logical device used by the allocated image.
+        let image = unsafe { image.retain_device(self.device.clone()) };
+        let family = native.queue_family_index();
+
+        drop(native);
+        // SAFETY: the HAL queue is only used to record the copy and stage a signal.
+        let queue = unsafe { self.queue.as_hal::<Vulkan>() }.ok_or_else(unavailable)?;
+        let mut transition = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("vivido.dmabuf.source"),
+        });
+        transition.transition_resources(
+            std::iter::empty(),
+            std::iter::once(wgpu::TextureTransition {
+                texture: &self.render_target.texture,
+                selector: None,
+                state: wgpu::TextureUses::COPY_SRC,
+            }),
+        );
+        // WGPU raw encoders cannot also contain tracked WGPU commands. Submit the
+        // source transition and this native copy in order in one batch.
+        let mut copy = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("vivido.dmabuf.export"),
+        });
+        let layers = vk::ImageSubresourceLayers::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .layer_count(1);
+        let region = vk::ImageCopy::default()
+            .src_subresource(layers)
+            .dst_subresource(layers)
+            .extent(vk::Extent3D { width, height, depth: 1 });
+        // SAFETY: the tracked source is in TRANSFER_SRC_OPTIMAL. The freshly allocated
+        // destination has identical format and size; its barriers bracket the only write.
+        unsafe {
+            copy.as_hal_mut::<Vulkan, _, _>(|command| {
+                let cmd = command.ok_or_else(unavailable)?.raw_handle();
+                // Keep WGPU's destruction guard for the full raw recording interval.
+                let source =
+                    self.render_target.texture.as_hal::<Vulkan>().ok_or_else(unavailable)?;
+                image.begin_access(cmd, family);
+                queue.raw_device().cmd_copy_image(
+                    cmd,
+                    source.raw_handle(),
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    image.raw(),
+                    vk::ImageLayout::GENERAL,
+                    &[region],
+                );
+                image.end_access(cmd, family);
+                Ok::<_, io::Error>(())
+            })
+        }?;
+        let submitter = self
+            .gpu_health
+            .submitter
+            .get_or_init(Submitter::new)
+            .as_ref()
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        let deadline = ticket.deadline();
+        let signal = image.signal_semaphore();
+        let key = image.key().clone();
+        let commands = [transition.finish(), copy.finish()];
+        let mut source = self.queued_source.borrow_mut();
+        let queued = source.upgrade().unwrap_or_default();
+        *source = Arc::downgrade(&queued);
+        drop(source);
+        let queue = self.queue.clone();
+        let device = self.device.clone();
+        let health = self.gpu_health.clone();
+        let schedule = |complete: Box<dyn FnOnce() + Send>| {
+            let _ = submitter.0.send(Box::new(move || {
+                // Submitting to a busy software driver can hold WGPU's resource locks
+                // until older work finishes. Poll without these locks before submitting,
+                // so closing a pane cannot block on an unrelated pending GPU command.
+                let (notify, ready) = mpsc::sync_channel(1);
+                queue.on_submitted_work_done(move || {
+                    let _ = notify.send(());
+                });
+                loop {
+                    if health.failed() || Instant::now() >= deadline {
+                        return;
+                    }
+                    let _ = device.poll(wgpu::PollType::Poll);
+                    if ready.try_recv().is_ok() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                // SAFETY: only WGPU submits to this queue. The native queue wrapper
+                // stages a signal after our copy and never directly submits commands.
+                let Some(native) = (unsafe { queue.as_hal::<Vulkan>() }) else {
+                    return;
+                };
+                queue.submit(commands);
+                // Later render passes can now reuse this target in queue order.
+                drop(queued);
+                // Any concurrent submit consuming this signal is ordered after our release.
+                native.add_signal_semaphore(signal, None);
+                queue.submit([]);
+                let signaled = !native.remove_signal_semaphore(signal);
+                queue.on_submitted_work_done(move || {
+                    if signaled && !health.failed() {
+                        complete();
+                    }
+                    drop(source_charge);
+                });
+                // Drive callbacks even after the terminal is hidden or destroyed.
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            }));
+        };
+        // SAFETY: schedule retains the image through the copy, external release and signal,
+        // and cancels failed jobs before submission or after queue completion.
+        let pending = unsafe { ticket.publish_after_completion(image, schedule) };
+        Ok((key, pending))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+
+    use super::*;
+    use crate::display::window::RenderSource;
+    use vello::{Scene, peniko::Color};
+    use winit::dpi::PhysicalSize;
+
+    // The test submits one deliberately held command immediately before the real export.
+    // Its host watchdog always signals the event, including during assertion unwinding.
+    struct HeldQueue {
+        device: wgpu::Device,
+        event: vk::Event,
+    }
+
+    impl HeldQueue {
+        fn new(device: &wgpu::Device) -> Self {
+            // SAFETY: the shareable device was checked by the warm-up export. The clone owns it.
+            let event = unsafe {
+                device
+                    .as_hal::<Vulkan>()
+                    .unwrap()
+                    .raw_device()
+                    .create_event(&vk::EventCreateInfo::default(), None)
+                    .unwrap()
+            };
+            Self { device: device.clone(), event }
+        }
+
+        fn submit(&self, queue: &wgpu::Queue) {
+            let mut encoder = self.device.create_command_encoder(&Default::default());
+            // SAFETY: this separate raw encoder records only the event wait. Its device
+            // owns the event, and the watchdog signals it before the event is destroyed.
+            unsafe {
+                let native = self.device.as_hal::<Vulkan>().unwrap();
+                encoder.as_hal_mut::<Vulkan, _, _>(|cmd| {
+                    native.raw_device().cmd_wait_events(
+                        cmd.unwrap().raw_handle(),
+                        &[self.event],
+                        vk::PipelineStageFlags::HOST,
+                        vk::PipelineStageFlags::ALL_COMMANDS,
+                        &[],
+                        &[],
+                        &[],
+                    );
+                });
+            }
+            queue.submit([encoder.finish()]);
+        }
+
+        fn signal(&self) {
+            // SAFETY: only the watchdog sets the live host-signallable Vulkan event.
+            unsafe {
+                self.device.as_hal::<Vulkan>().unwrap().raw_device().set_event(self.event).unwrap()
+            };
+        }
+    }
+
+    impl Drop for HeldQueue {
+        fn drop(&mut self) {
+            self.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            // SAFETY: the watchdog has joined and the queue has retired its sole event use.
+            unsafe {
+                self.device.as_hal::<Vulkan>().unwrap().raw_device().destroy_event(self.event, None)
+            };
+        }
+    }
+
+    #[test]
+    fn linux_dmabuf_export_retires_after_terminal_closes() {
+        let _guard = super::super::gpu_test_lock();
+        let required = std::env::var_os("VIVIDO_REQUIRE_DMABUF").is_some();
+        if super::super::offscreen_device().is_err() {
+            assert!(!required, "no offscreen GPU adapter");
+            eprintln!("Skipping DMA-BUF export: no offscreen GPU adapter");
+            return;
+        }
+        let budget = dmabuf::Budget::new(3).unwrap();
+        let pool = dmabuf::Pool::new(2, budget.clone()).unwrap();
+        let peer = dmabuf::Pool::new(1, budget.clone()).unwrap();
+        let mut renderer =
+            SceneRenderer::new(RenderSource::Offscreen, PhysicalSize::new(4, 2), false).unwrap();
+        assert!(matches!(
+            renderer.begin_linux_shared_frame(&pool),
+            Err(ScreenshotError::NoPresentedFrame)
+        ));
+        assert!(renderer.render(&Scene::new(), Color::from_rgb8(11, 22, 33)).unwrap());
+        let (key, pending) = match renderer.export_dmabuf(&pool) {
+            Ok(frame) => frame,
+            Err(error) if !required && error.kind() == io::ErrorKind::Unsupported => {
+                eprintln!("Skipping DMA-BUF export: {error}");
+                return;
+            },
+            Err(error) => panic!("completed terminal frame export failed: {error}"),
+        };
+        drop((key, pending));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while budget.allocated() != 0 {
+            assert!(Instant::now() < deadline, "warm-up export did not retire");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let gate = HeldQueue::new(&renderer.device);
+        let held = peer.reserve_texture().unwrap();
+        std::thread::scope(|scope| {
+            let (release, receiver) = std::sync::mpsc::channel();
+            let gate = &gate;
+            let watchdog = scope.spawn(move || {
+                let requested = receiver.recv_timeout(Duration::from_secs(10)).is_ok();
+                gate.signal();
+                requested
+            });
+
+            gate.submit(&renderer.queue);
+
+            let (key, mut pending) = renderer.begin_linux_shared_frame(&pool).unwrap().unwrap();
+            let format = vk::Format::R8G8B8A8_UNORM;
+            assert!(pending.matches_image(&pool, &key, 4, 2, format));
+            assert!(!pending.matches_image(&peer, &key, 4, 2, format));
+            {
+                // SAFETY: borrow the exact instance and device used to submit the event and export.
+                let native = unsafe { gate.device.as_hal::<Vulkan>() }.unwrap();
+                // SAFETY: the Vulkan HAL supplies the matching handles and extension set.
+                let sharing = unsafe {
+                    dmabuf::Device::borrow(
+                        native.shared_instance().raw_instance(),
+                        native.raw_physical_device(),
+                        native.raw_device(),
+                        native.enabled_device_extensions(),
+                    )
+                }
+                .unwrap();
+
+                assert!(pool.try_import(&sharing, &key, &mut pending).unwrap().is_none());
+            }
+
+            assert!(renderer.begin_linux_shared_frame(&pool).unwrap().is_none());
+
+            pool.revoke();
+            assert!(!pending.matches_image(&pool, &key, 4, 2, format));
+
+            drop((pending, key, renderer));
+
+            assert_eq!(budget.allocated(), 3, "in-flight textures lost their charges");
+            release.send(()).unwrap();
+            assert!(watchdog.join().unwrap(), "terminal export blocked on the producer GPU");
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while budget.allocated() > 1 {
+            assert!(Instant::now() < deadline, "producer image survived queue completion");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        drop(held);
+        assert_eq!(budget.allocated(), 0);
+    }
+}

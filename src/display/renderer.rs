@@ -196,6 +196,27 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+#[cfg(all(feature = "gpu-sharing", target_os = "linux"))]
+mod linux_export;
+#[cfg(all(feature = "gpu-sharing", target_os = "linux"))]
+type CachedRenderer = linux_export::DeviceResource<Renderer>;
+#[cfg(all(feature = "gpu-sharing", target_os = "linux"))]
+type CachedMedia = linux_export::DeviceResource<VividMediaRenderer>;
+#[cfg(not(all(feature = "gpu-sharing", target_os = "linux")))]
+type CachedMedia = VividMediaRenderer;
+#[cfg(not(all(feature = "gpu-sharing", target_os = "linux")))]
+use vello::Renderer as CachedRenderer;
+
+struct PaneTarget {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
+#[cfg(all(feature = "gpu-sharing", target_os = "linux"))]
+type OwnedTarget = linux_export::DeviceResource<PaneTarget>;
+#[cfg(not(all(feature = "gpu-sharing", target_os = "linux")))]
+type OwnedTarget = PaneTarget;
+
 /// GPU resources for rendering window, offscreen, and embedded scenes.
 pub struct SceneRenderer {
     /// Owns the wgpu instance and the surface's device. Absent when rendering offscreen.
@@ -207,21 +228,22 @@ pub struct SceneRenderer {
     /// Owns the DirectComposition visual tree backing a Windows surface.
     #[cfg(windows)]
     composition: Option<WindowsComposition>,
-    renderer: Rc<RefCell<Renderer>>,
+    renderer: Rc<RefCell<CachedRenderer>>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     gpu_health: GpuHealth,
     /// Whether the render target has a drawable (non-zero) size.
     valid_target: bool,
     max_surface_dimension: u32,
-    media: VividMediaRenderer,
+    media: CachedMedia,
     overlays: super::overlay::OverlayRenderer,
     /// Rounds the finished frame's corners. Built only for a window which draws its own frame.
     corners: Option<CornerMask>,
     /// Physical corner radius applied to the finished frame; zero leaves the corners square.
     corner_radius: f32,
-    render_target: wgpu::Texture,
-    render_target_view: wgpu::TextureView,
+    #[cfg(all(feature = "gpu-sharing", target_os = "linux"))]
+    queued_source: RefCell<std::sync::Weak<()>>,
+    render_target: OwnedTarget,
     /// Size of `render_target`, which is also the surface size when there is a surface.
     target_size: PhysicalSize<u32>,
     /// Whether `render_target` holds a frame. Screenshots read that texture, not the swapchain,
@@ -300,7 +322,7 @@ pub struct SharedRenderContext(Rc<RefCell<SharedRenderState>>);
 
 struct SharedRenderState {
     context: RenderContext,
-    renderers: Vec<Option<Rc<RefCell<Renderer>>>>,
+    renderers: Vec<Option<Rc<RefCell<CachedRenderer>>>>,
     device_health: Vec<GpuHealth>,
 }
 
@@ -308,7 +330,7 @@ struct SharedRenderState {
 struct OffscreenContext {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    renderer: Rc<RefCell<Renderer>>,
+    renderer: Rc<RefCell<CachedRenderer>>,
     health: GpuHealth,
 }
 
@@ -316,7 +338,11 @@ struct OffscreenContext {
 /// allocations. Creating a view of such a texture invokes its default panic handler. Retain the
 /// first failure instead, so resize and rendering can enter recovery without a modal panic dialog.
 #[derive(Clone, Default)]
-struct GpuHealth(Arc<Mutex<Option<String>>>);
+struct GpuHealth {
+    failure: Arc<Mutex<Option<String>>>,
+    #[cfg(all(feature = "gpu-sharing", target_os = "linux"))]
+    submitter: Arc<std::sync::OnceLock<std::io::Result<linux_export::Submitter>>>,
+}
 
 impl GpuHealth {
     fn monitor(device: &wgpu::Device) -> Self {
@@ -331,15 +357,15 @@ impl GpuHealth {
     }
 
     fn record(&self, error: String) {
-        self.0.lock().get_or_insert(error);
+        self.failure.lock().get_or_insert(error);
     }
 
     fn failed(&self) -> bool {
-        self.0.lock().is_some()
+        self.failure.lock().is_some()
     }
 
     fn check(&self) -> Result<(), Error> {
-        match &*self.0.lock() {
+        match &*self.failure.lock() {
             Some(error) => Err(Error::GpuUnavailable(error.clone())),
             None => Ok(()),
         }
@@ -359,7 +385,7 @@ impl SharedRenderState {
         &mut self,
         device_id: usize,
         device: &wgpu::Device,
-    ) -> Result<Rc<RefCell<Renderer>>, vello::Error> {
+    ) -> Result<Rc<RefCell<CachedRenderer>>, vello::Error> {
         if self.renderers.len() <= device_id {
             self.renderers.resize_with(device_id + 1, || None);
         }
@@ -367,7 +393,10 @@ impl SharedRenderState {
             return Ok(Rc::clone(renderer));
         }
 
-        let renderer = Rc::new(RefCell::new(create_renderer(device)?));
+        let renderer = create_renderer(device)?;
+        #[cfg(all(feature = "gpu-sharing", target_os = "linux"))]
+        let renderer = CachedRenderer::new(renderer, self.health_for(device_id));
+        let renderer = Rc::new(RefCell::new(renderer));
         self.renderers[device_id] = Some(Rc::clone(&renderer));
         Ok(renderer)
     }
@@ -408,8 +437,10 @@ fn offscreen_render_context() -> Result<Rc<OffscreenContext>, Error> {
         // with the last window, before platform thread-local teardown.
         let (device, queue) = offscreen_device()?;
         let health = GpuHealth::monitor(&device);
-        let renderer =
-            Rc::new(RefCell::new(create_renderer(&device).map_err(Error::CreateRenderer)?));
+        let renderer = create_renderer(&device).map_err(Error::CreateRenderer)?;
+        #[cfg(all(feature = "gpu-sharing", target_os = "linux"))]
+        let renderer = CachedRenderer::new(renderer, health.clone());
+        let renderer = Rc::new(RefCell::new(renderer));
         let context = Rc::new(OffscreenContext { device, queue, renderer, health });
         *slot = Rc::downgrade(&context);
         Ok(context)
@@ -577,8 +608,9 @@ impl SceneRenderer {
 
         let max_surface_dimension = device.limits().max_texture_dimension_2d.min(8192);
         let media = VividMediaRenderer::new(&device);
-        let (render_target, render_target_view) =
-            create_render_target(&device, target_size.width, target_size.height);
+        #[cfg(all(feature = "gpu-sharing", target_os = "linux"))]
+        let media = CachedMedia::new(media, gpu_health.clone());
+        let render_target = create_pane_target(&device, target_size, &gpu_health);
         gpu_health.check()?;
 
         let overlay_health = gpu_health.clone();
@@ -607,8 +639,9 @@ impl SceneRenderer {
             overlays,
             corners: None,
             corner_radius: 0.0,
+            #[cfg(all(feature = "gpu-sharing", target_os = "linux"))]
+            queued_source: RefCell::default(),
             render_target,
-            render_target_view,
             target_size,
             has_rendered_frame: false,
             hidden_released: false,
@@ -679,8 +712,11 @@ impl SceneRenderer {
         if let (Some(context), Some(surface)) = (&self.context, &mut self.surface) {
             reconfigure_surface(&context.0.borrow().context, surface, size.width, size.height);
         }
-        (self.render_target, self.render_target_view) =
-            create_render_target(&self.device, size.width, size.height);
+        #[cfg(all(feature = "gpu-sharing", target_os = "linux"))]
+        {
+            *self.queued_source.get_mut() = std::sync::Weak::new();
+        }
+        self.render_target = create_pane_target(&self.device, size, &self.gpu_health);
         self.target_size = size;
         self.valid_target = !self.gpu_health.failed();
     }
@@ -904,6 +940,15 @@ impl SceneRenderer {
             None => None,
         };
 
+        // A deferred native copy may not yet be ordered on our queue. Keep its exact
+        // source immutable; Vello repaints the full next target from the new scene.
+        #[cfg(all(feature = "gpu-sharing", target_os = "linux"))]
+        if self.queued_source.get_mut().strong_count() != 0 {
+            self.render_target =
+                create_pane_target(&self.device, self.target_size, &self.gpu_health);
+            *self.queued_source.get_mut() = std::sync::Weak::new();
+            self.has_rendered_frame = false;
+        }
         self.paint_scene(scene, base_color, width, height)?;
         self.gpu_health.check()?;
 
@@ -925,7 +970,7 @@ impl SceneRenderer {
                             aspect: wgpu::TextureAspect::All,
                         },
                         wgpu::TexelCopyTextureInfo {
-                            texture: &self.render_target,
+                            texture: &self.render_target.texture,
                             mip_level: 0,
                             origin: wgpu::Origin3d { x: destination.x, y: destination.y, z: 0 },
                             aspect: wgpu::TextureAspect::All,
@@ -947,7 +992,7 @@ impl SceneRenderer {
             corners.apply(
                 &self.device,
                 &self.queue,
-                &self.render_target_view,
+                &self.render_target.view,
                 self.target_size,
                 self.corner_radius,
             );
@@ -963,7 +1008,7 @@ impl SceneRenderer {
             surface.blitter.copy(
                 &self.device,
                 &mut encoder,
-                &self.render_target_view,
+                &self.render_target.view,
                 &surface_view,
             );
             self.queue.submit([encoder.finish()]);
@@ -982,8 +1027,10 @@ impl SceneRenderer {
 
     /// Borrow the current embedded frame, when available.
     pub fn embedded_frame(&self) -> Option<EmbeddedFrame<'_>> {
-        (self.has_rendered_frame && !self.gpu_health.failed())
-            .then_some(EmbeddedFrame { texture: &self.render_target, size: self.target_size })
+        (self.has_rendered_frame && !self.gpu_health.failed()).then_some(EmbeddedFrame {
+            texture: &self.render_target.texture,
+            size: self.target_size,
+        })
     }
 
     /// Whether the render target holds a frame a screenshot could read.
@@ -1009,7 +1056,7 @@ impl SceneRenderer {
         }
         self.gpu_health.check().map_err(|error| ScreenshotError::Readback(error.to_string()))?;
         let frame = pool
-            .copy(&self.device, &self.queue, &self.render_target)
+            .copy(&self.device, &self.queue, &self.render_target.texture)
             .map_err(|error| ScreenshotError::Readback(error.to_string()))?;
         self.gpu_health.check().map_err(|error| ScreenshotError::Readback(error.to_string()))?;
         Ok(frame)
@@ -1022,7 +1069,11 @@ impl SceneRenderer {
     /// It does not simulate physical device removal.
     /// Call only on the native renderer worker. Returns whether loss was observed.
     #[cfg(any(
-        all(feature = "test-util", feature = "gpu-sharing", target_os = "macos"),
+        all(
+            feature = "test-util",
+            feature = "gpu-sharing",
+            any(target_os = "macos", target_os = "linux")
+        ),
         all(test, target_os = "linux", feature = "wayland")
     ))]
     pub fn destroy_gpu_device_for_test(&self) -> bool {
@@ -1047,7 +1098,7 @@ impl SceneRenderer {
             return Err(ScreenshotError::NoPresentedFrame);
         }
         self.gpu_health.check().map_err(|error| ScreenshotError::Device(error.to_string()))?;
-        match pool.begin_copy(&self.device, &self.queue, &self.render_target) {
+        match pool.begin_copy(&self.device, &self.queue, &self.render_target.texture) {
             Ok(ticket) => Ok(Some(ticket)),
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
             Err(error) => Err(ScreenshotError::Readback(error.to_string())),
@@ -1069,12 +1120,15 @@ impl SceneRenderer {
             return Err(ScreenshotError::NoPresentedFrame);
         }
         self.gpu_health.check().map_err(|error| ScreenshotError::Readback(error.to_string()))?;
-        let pending =
-            match pool.begin_importable_copy(&self.device, &self.queue, &self.render_target) {
-                Ok(pending) => pending,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
-                Err(error) => return Err(ScreenshotError::Readback(error.to_string())),
-            };
+        let pending = match pool.begin_importable_copy(
+            &self.device,
+            &self.queue,
+            &self.render_target.texture,
+        ) {
+            Ok(pending) => pending,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
+            Err(error) => return Err(ScreenshotError::Readback(error.to_string())),
+        };
         self.gpu_health.check().map_err(|error| ScreenshotError::Readback(error.to_string()))?;
         Ok(Some(SharedFrame { pending, health: self.gpu_health.clone() }))
     }
@@ -1088,7 +1142,7 @@ impl SceneRenderer {
         &self,
         pending: &mut SharedFrame,
     ) -> Result<Option<Arc<vivid_sdk::gpu_share::Frame>>, ScreenshotError> {
-        if !Arc::ptr_eq(&self.gpu_health.0, &pending.health.0) {
+        if !Arc::ptr_eq(&self.gpu_health.failure, &pending.health.failure) {
             return Err(ScreenshotError::Readback("GPU export renderer was replaced".into()));
         }
         pending.poll()
@@ -1120,7 +1174,7 @@ impl SceneRenderer {
             label: Some("vivido.screenshot.copy"),
         });
         encoder.copy_texture_to_buffer(
-            self.render_target.as_image_copy(),
+            self.render_target.texture.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
                 buffer: &readback,
                 layout: wgpu::TexelCopyBufferLayout {
@@ -1280,7 +1334,7 @@ impl SceneRenderer {
                     &self.device,
                     &self.queue,
                     scene,
-                    &self.render_target_view,
+                    &self.render_target.view,
                     &params,
                 )
                 .map_err(Error::Render)
@@ -1297,7 +1351,7 @@ impl SceneRenderer {
                     &self.device,
                     &self.queue,
                     scene,
-                    &self.render_target_view,
+                    &self.render_target.view,
                     &params,
                     vello::low_level::DebugLayers::none(),
                 ),
@@ -1602,6 +1656,18 @@ fn reconfigure_surface(
     surface.config.width = width;
     surface.config.height = height;
     context.configure_surface(surface);
+}
+
+fn create_pane_target(
+    device: &wgpu::Device,
+    size: PhysicalSize<u32>,
+    _health: &GpuHealth,
+) -> OwnedTarget {
+    let (texture, view) = create_render_target(device, size.width, size.height);
+    let target = PaneTarget { texture, view };
+    #[cfg(all(feature = "gpu-sharing", target_os = "linux"))]
+    let target = OwnedTarget::new(target, _health.clone());
+    target
 }
 
 fn create_render_target(

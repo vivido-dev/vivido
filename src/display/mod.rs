@@ -406,6 +406,8 @@ pub struct Display {
     /// Kept so a renderer rebuilt after GPU device loss can be re-attached to the same scene.
     vivid_scene: Option<crate::vivid::scene::SharedScene>,
     renderer_unavailable: bool,
+    #[cfg(all(feature = "gpu-sharing", target_os = "linux"))]
+    renderer_generation: u64,
     renderer_retry_delay: Duration,
     cached_scene: Option<Scene>,
     cached_microphone_label: String,
@@ -517,15 +519,47 @@ impl Display {
 
     /// Destroys the renderer's logical device for native recovery checks.
     ///
-    /// Available to the macOS GPU-sharing test harness and Linux Wayland unit tests.
+    /// Available to the macOS and Linux GPU-sharing test harnesses and Linux Wayland unit tests.
     /// Returns whether real WGPU loss notification was observed within five seconds.
     /// Call on the native worker; this does not simulate physical GPU removal.
     #[cfg(any(
-        all(feature = "test-util", feature = "gpu-sharing", target_os = "macos"),
+        all(
+            feature = "test-util",
+            feature = "gpu-sharing",
+            any(target_os = "macos", target_os = "linux")
+        ),
         all(test, target_os = "linux", feature = "wayland")
     ))]
     pub fn destroy_gpu_device_for_test(&self) -> bool {
         self.scene_renderer.destroy_gpu_device_for_test()
+    }
+
+    /// Identifies the current rendering generation within this terminal's lifetime.
+    /// Returns `None` while its device is lost or the backing renderer is unavailable.
+    #[cfg(all(feature = "gpu-sharing", target_os = "linux"))]
+    pub fn gpu_renderer_generation(&self) -> Option<u64> {
+        (!self.renderer_unavailable && !self.scene_renderer.gpu_failed())
+            .then_some(self.renderer_generation)
+    }
+
+    /// Exports the last rendered terminal frame to a same-adapter Linux Vulkan host.
+    ///
+    /// A saturated pool yields `None`. Revoke the pool when its terminal generation changes.
+    ///
+    /// # Errors
+    /// Returns an error when the frame is unavailable or native sharing fails.
+    #[cfg(all(feature = "gpu-sharing", target_os = "linux"))]
+    pub fn begin_linux_shared_frame(
+        &self,
+        pool: &vivid_sdk::gpu_share::dmabuf::Pool,
+    ) -> Result<
+        Option<(vivid_sdk::gpu_share::dmabuf::FrameKey, vivid_sdk::gpu_share::dmabuf::Pending)>,
+        ScreenshotError,
+    > {
+        if self.renderer_unavailable {
+            return Err(ScreenshotError::NoPresentedFrame);
+        }
+        self.scene_renderer.begin_linux_shared_frame(pool)
     }
 
     /// Starts a private, same-adapter DX12 export from the last rendered terminal frame.
@@ -698,6 +732,8 @@ impl Display {
             scene_renderer,
             vivid_scene: None,
             renderer_unavailable: false,
+            #[cfg(all(feature = "gpu-sharing", target_os = "linux"))]
+            renderer_generation: 0,
             renderer_retry_delay: INITIAL_RENDERER_RETRY,
             cached_scene: None,
             cached_microphone_label: String::new(),
@@ -2181,11 +2217,19 @@ impl Display {
     }
 
     fn rebuild_renderer(&mut self, config: &UiConfig) -> Result<(), renderer::Error> {
+        #[cfg(all(feature = "gpu-sharing", target_os = "linux"))]
+        let next_generation = self.renderer_generation.checked_add(1).ok_or_else(|| {
+            renderer::Error::GpuUnavailable("renderer generation exhausted".into())
+        })?;
         self.scene_renderer.rebuild(
             self.window.render_source(),
             self.window.inner_size(),
             config.window_opacity() < 1.0,
         )?;
+        #[cfg(all(feature = "gpu-sharing", target_os = "linux"))]
+        {
+            self.renderer_generation = next_generation;
+        }
         self.renderer_unavailable = false;
         self.invalidate_cached_scene();
         if let Some(scene) = self.vivid_scene.clone() {
