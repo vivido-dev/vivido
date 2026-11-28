@@ -115,7 +115,7 @@ impl Probe {
         for (index, [x, y]) in points.into_iter().enumerate() {
             encoder.copy_texture_to_buffer(
                 wgpu::TexelCopyTextureInfo {
-                    texture: &renderer.render_target,
+                    texture: &renderer.render_target.texture,
                     mip_level: 0,
                     origin: wgpu::Origin3d { x, y, z: 0 },
                     aspect: wgpu::TextureAspect::All,
