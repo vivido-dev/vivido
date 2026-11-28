@@ -302,10 +302,13 @@ color = "#ff8700"
 
 ## `bell`
 
-When an unfocused native window receives a bell with urgency hints enabled, Vivido requests
-critical attention from the operating system. A focused window still runs its configured visual
-and command bell. On macOS, the Dock also offers **New OS Window**, which opens a separate terminal
-in the home directory. OSC 9;4 progress updates the Dock tile independently of the bell.
+Vivido runs the configured visual and command bell regardless of focus. When the owning native
+window is unfocused and urgency hints are enabled, Vivido also requests critical attention from
+the operating system. On Wayland this rule applies to every tab in the window, including
+background tabs. The compositor controls how it displays the request.
+
+On macOS, the Dock also offers **New OS Window**, which opens a separate terminal in the home
+directory. OSC 9;4 progress updates the Dock tile independently of the bell.
 
 | Field | Type | Default | Description |
 |---|---|---|---|

@@ -29,20 +29,14 @@ impl PaneHost for NativePaneHost {
     fn create_pane(
         &self,
         processor: &mut Processor,
-        _event_loop: &ActiveEventLoop,
+        event_loop: &ActiveEventLoop,
         cwd: &Path,
         terminal_options: &TerminalOptions,
     ) -> Result<WindowId, Box<dyn Error>> {
         let mut options = WindowOptions::default();
         options.terminal_options = terminal_options.clone();
-        options.no_activate = true;
         options.terminal_options.working_directory = Some(cwd.to_owned());
-        let chrome_size = self.chrome.inner_size();
-        processor.create_embedded_pane(
-            PhysicalSize::new(chrome_size.width.max(160), chrome_size.height.max(80)),
-            self.chrome.scale_factor(),
-            options,
-        )
+        self.create_pane_with_options(processor, event_loop, options)
     }
 
     fn create_pane_with_options(
@@ -53,11 +47,14 @@ impl PaneHost for NativePaneHost {
     ) -> Result<WindowId, Box<dyn Error>> {
         options.no_activate = true;
         let size = self.chrome.inner_size();
-        processor.create_embedded_pane(
+        let id = processor.create_embedded_pane(
             PhysicalSize::new(size.width.max(160), size.height.max(80)),
             self.chrome.scale_factor(),
             options,
-        )
+        )?;
+        let pane = processor.window_mut(id).ok_or("created terminal pane is missing")?;
+        pane.display.window.set_attention_owner(&self.chrome);
+        Ok(id)
     }
 
     fn move_pane(&self, processor: &mut Processor, pane: WindowId, rect: PhysicalRect) {

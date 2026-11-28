@@ -116,8 +116,7 @@ static NEXT_HEADLESS_ID: AtomicU64 = AtomicU64::new(1 << 63);
 
 /// State a windowing system would otherwise own on our behalf.
 ///
-/// Every field is a [`Cell`] because the windowing-system setters take `&self`; mirroring that
-/// signature keeps all ~50 call sites of [`Window`] unchanged.
+/// Geometry and visibility use [`Cell`] to mirror the native setters that take `&self`.
 struct HeadlessWindow {
     id: WindowId,
     size: Cell<PhysicalSize<u32>>,
@@ -127,6 +126,8 @@ struct HeadlessWindow {
     fullscreen: Cell<bool>,
     theme: Cell<Option<Theme>>,
     embedded: bool,
+    #[cfg(target_os = "linux")]
+    attention_owner: std::sync::Weak<WinitWindow>,
 }
 
 impl HeadlessWindow {
@@ -141,6 +142,8 @@ impl HeadlessWindow {
             fullscreen: Cell::new(false),
             theme: Cell::new(theme),
             embedded,
+            #[cfg(target_os = "linux")]
+            attention_owner: std::sync::Weak::new(),
         }
     }
 }
@@ -199,7 +202,7 @@ impl Backend {
 ///
 /// Wraps the underlying windowing library to provide a stable API in Vivido. A window is either
 /// backed by the windowing system or, in headless mode, by nothing at all: it owns its geometry
-/// directly and every presentation-only operation becomes a no-op.
+/// directly. An embedded Wayland pane can request attention through its owning toplevel.
 pub struct Window {
     /// Flag tracking that we have a frame we can draw.
     pub has_frame: bool,
@@ -766,9 +769,28 @@ impl Window {
         }
     }
 
+    /// Route this embedded pane's bell to its owning Wayland toplevel.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn set_attention_owner(&mut self, owner: &Arc<WinitWindow>) {
+        if let Backend::Headless(pane) = &mut self.backend {
+            pane.attention_owner = Arc::downgrade(owner);
+        }
+    }
+
     /// Request or clear the platform's user-attention indication.
     pub fn set_urgent(&self, is_urgent: bool) {
-        let Some(window) = self.backend.winit() else { return };
+        let window = match &self.backend {
+            Backend::Winit(window) => Arc::clone(window),
+            #[cfg(target_os = "linux")]
+            Backend::Headless(pane) => match pane.attention_owner.upgrade() {
+                // The compositor clears urgency when the toplevel gains focus.
+                // A background tab must not raise urgency on an already focused window.
+                Some(owner) if is_urgent && !owner.has_focus() => owner,
+                _ => return,
+            },
+            #[cfg(not(target_os = "linux"))]
+            Backend::Headless(_) => return,
+        };
         let attention = if is_urgent { Some(UserAttentionType::Critical) } else { None };
 
         window.request_user_attention(attention);
