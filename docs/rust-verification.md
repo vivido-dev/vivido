@@ -55,7 +55,7 @@ and DLL to `target/overlay-test-tools/`. Build and stage the SDK module:
 $env:LUA_LIB = (Resolve-Path target/overlay-test-tools/LuaJIT/src).Path
 $env:LUA_LIB_NAME = 'lua51'
 cargo build --manifest-path ../vivid_sdk/lua-bindings/Cargo.toml
-Copy-Item ../vivid_sdk/lua-bindings/target/debug/vivid_sdk_lua.dll ../vivid_sdk/lua/vivid_sdk.dll
+Copy-Item ../vivid_sdk/lua-bindings/target/debug/vivid_sdk.dll ../vivid_sdk/lua/vivid_sdk.dll
 ```
 
 Use `VIVI_TEST_BIN` and `VVMUX_TEST_BIN` for other executable locations, and

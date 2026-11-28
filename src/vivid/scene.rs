@@ -78,8 +78,18 @@ pub struct Frame {
     pub damage: Option<Arc<[RasterDamageRect]>>,
 }
 
+// The GPU can finish submitting a selection after the decoder publishes the next frame.
+#[derive(Debug, Clone)]
+struct PresentationBinding {
+    track_instance: Arc<()>,
+    surface_revision: SurfaceRevision,
+    target_generation: TargetGeneration,
+    media_epoch: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct RenderItem {
+    binding: Option<PresentationBinding>,
     pub track_key: TrackKey,
     pub surface_key: SurfaceKey,
     pub surface_generation: SurfaceGeneration,
@@ -221,6 +231,7 @@ struct Surface {
 
 #[derive(Debug, Clone)]
 struct Track {
+    instance: Arc<()>,
     configuration: TrackConfiguration,
     state: TrackState,
     lifecycle: u64,
@@ -405,7 +416,10 @@ impl State {
         let Some(items) = self.render_cache.as_mut() else {
             return;
         };
-        for item in Arc::make_mut(items).iter_mut().filter(|item| item.track_key == identity) {
+        for item in Arc::make_mut(items)
+            .iter_mut()
+            .filter(|item| item.track_key == identity && item.binding.is_some())
+        {
             item.frame = frame.clone();
         }
     }
@@ -980,6 +994,7 @@ impl SharedScene {
             return Err("track already exists");
         }
         let track = Track {
+            instance: Arc::new(()),
             configuration,
             state: TrackState::new(),
             lifecycle: 1,
@@ -2213,6 +2228,12 @@ impl SharedScene {
                     continue;
                 };
                 items.push(RenderItem {
+                    binding: Some(PresentationBinding {
+                        track_instance: Arc::clone(&track.instance),
+                        surface_revision: surface.revision,
+                        target_generation: scene.target_generation,
+                        media_epoch: track.state.media_epoch,
+                    }),
                     track_key,
                     surface_key,
                     surface_generation: surface.generation,
@@ -2264,6 +2285,7 @@ impl SharedScene {
                 None => None,
             };
             items.push(RenderItem {
+                binding: None,
                 track_key: poster.track_key,
                 surface_key: poster.track_key.surface(),
                 surface_generation: poster.surface_generation,
@@ -2293,41 +2315,52 @@ impl SharedScene {
         }
     }
 
-    pub fn mark_presented(
-        &self,
-        identity: TrackIdentity,
-        channel_generation: ChannelGeneration,
-        surface_generation: SurfaceGeneration,
-        frame_id: u64,
-        pts_us: i64,
-    ) -> Result<(), PresentationRejection> {
+    /// Record the snapshot frame submitted to the media queue.
+    pub(crate) fn mark_presented(&self, item: &RenderItem) -> Result<(), PresentationRejection> {
+        let Some(binding) = &item.binding else {
+            // A retained poster can outlive the track whose pixels it holds.
+            return Ok(());
+        };
         let mut state = self.lock();
-        let Some(surface) = state.surfaces.get(&identity.surface()) else {
-            // Retained terminal-native posters have no live track milestone to acknowledge.
-            return Ok(());
-        };
-        if surface.generation != surface_generation {
-            return Err(PresentationRejection::Superseded("stale surface generation"));
-        }
-        let Some(track) = state.tracks.get_mut(&identity) else {
-            return Ok(());
-        };
-        if track.state.channel_generation != channel_generation
-            || track.frame.as_ref().is_none_or(|frame| frame.frame_id != frame_id)
+        let stale_surface = PresentationRejection::Superseded("stale surface mapping");
+        let surface = state.surfaces.get(&item.surface_key).ok_or(stale_surface)?;
+        if surface.generation != item.surface_generation
+            || surface.revision != binding.surface_revision
+            || state.target_generation != binding.target_generation
         {
-            return Err(PresentationRejection::Superseded("stale frame presentation"));
+            return Err(stale_surface);
         }
-        track.last_presented_pts_us = Some(pts_us);
-        track.last_presentation_id = track
+        let stale_track = PresentationRejection::Superseded("stale frame presentation");
+        let track = state.tracks.get_mut(&item.track_key).ok_or(stale_track)?;
+        if !Arc::ptr_eq(&track.instance, &binding.track_instance)
+            || track.state.channel_generation != item.channel_generation
+            || track.state.media_epoch != binding.media_epoch
+            || track.lifecycle != 1
+            || track.last_decoded_pts_us.is_none()
+        {
+            return Err(stale_track);
+        }
+        // A normally closed channel may still have its final picture in flight.
+        let latest = track.frame.as_ref().ok_or(stale_track)?;
+        if track.state.milestones & MILESTONE_CHANNEL_DETACHED != 0
+            && !Arc::ptr_eq(latest, &item.frame)
+        {
+            return Err(stale_track);
+        }
+
+        let receipt = track
             .last_presentation_id
             .checked_add(1)
             .ok_or(PresentationRejection::Failed("presentation ID exhausted"))?;
-        track.state.milestones |= MILESTONE_PRESENTED;
-        track.state.revision = track
+        let revision = track
             .state
             .revision
             .advance()
             .map_err(|_| PresentationRejection::Failed("track revision exhausted"))?;
+        track.last_presented_pts_us = Some(item.frame.pts_us);
+        track.last_presentation_id = receipt;
+        track.state.milestones |= MILESTONE_PRESENTED;
+        track.state.revision = revision;
         self.0.changed.notify_all();
         Ok(())
     }
@@ -2955,88 +2988,212 @@ mod tests {
         );
     }
 
-    /// A frame is composited from a snapshot and acknowledged after the GPU submit, so a resize
-    /// landing in between supersedes it. That is ordinary window movement, not a presenter fault,
-    /// and it must stay distinguishable from a record that genuinely could not be advanced.
-    #[test]
-    fn a_presentation_a_resize_overtook_is_superseded_rather_than_failed() {
-        let scene = SharedScene::for_test();
-        let session = session(6, 1);
-        let context = session.context(1).unwrap();
-        let surface_identity = context.surface(1).unwrap();
-        let track_identity = surface_identity.track(1).unwrap();
-        scene.register_session(session, TargetGeneration::ONE).unwrap();
-        scene.create_surface(surface_identity, definition(1, 1)).unwrap();
+    fn timed_video_configuration() -> TrackConfiguration {
+        let maximum_record_body = vivid_protocol::media::video_body_len(16).unwrap();
+        TrackConfiguration {
+            direction: Default::default(),
+            context_id: 1,
+            surface_id: 1,
+            track_id: 1,
+            slot: SLOT_PRIMARY_VIDEO,
+            mode: TrackMode::Timed,
+            lane: LaneClass::Bulk,
+            maximum_record_body,
+            maximum_rate_millihertz: 30_000,
+            maximum_encoded_bits_per_second: 1_000_000,
+            maximum_records_per_second: 30,
+            maximum_inflight_body_bytes: u64::from(maximum_record_body) * 2,
+            kind: KindConfiguration::Video(VideoConfiguration {
+                codec: "av1".into(),
+                packetization: "av1-low-overhead-tu-v1".into(),
+                extradata: vec![],
+                coded_width: 1,
+                coded_height: 1,
+                profile: 0,
+                level: 0,
+                maximum_reorder_depth: 1,
+                color_primaries: 1,
+                transfer: 1,
+                matrix: 0,
+                signal_range: 1,
+                aspect_numerator: 1,
+                aspect_denominator: 1,
+                maximum_access_unit_bytes: 16,
+                codec_string: None,
+                decoder_configuration: None,
+            }),
+            target_latency_us: 0,
+            maximum_latency_us: 1_000_000,
+            retained_pixel_charge: 1,
+        }
+    }
+
+    fn publish_picture(scene: &SharedScene, track: TrackIdentity, id: u64, pts_us: i64) {
+        let generation = scene.track_status(track).unwrap().state.channel_generation;
         scene
-            .create_track(
-                track_identity,
-                TrackConfiguration {
-                    direction: Default::default(),
-                    context_id: 1,
-                    surface_id: 1,
-                    track_id: 1,
-                    slot: SLOT_RASTER,
-                    mode: TrackMode::Live,
-                    lane: LaneClass::Bulk,
-                    maximum_record_body: 128,
-                    maximum_rate_millihertz: 1_000,
-                    maximum_encoded_bits_per_second: 8_192,
-                    maximum_records_per_second: 1,
-                    maximum_inflight_body_bytes: 1_024,
-                    kind: KindConfiguration::Raster(RasterConfiguration {
-                        width: 1,
-                        height: 1,
-                        alpha_mode: ALPHA_STRAIGHT,
-                        delta_enabled: false,
-                        maximum_delta_operations: 1,
-                        zstd_enabled: false,
-                    }),
-                    target_latency_us: 0,
-                    maximum_latency_us: 1_000_000,
-                    retained_pixel_charge: 1,
+            .publish_decoded_frame(
+                track,
+                generation,
+                Frame {
+                    frame_id: id,
+                    pts_us,
+                    width: 1,
+                    height: 1,
+                    sar_num: 1,
+                    sar_den: 1,
+                    alpha_mode: ALPHA_STRAIGHT,
+                    rgba: Arc::new(RgbaBuffer::new(vec![0, 0, 0, 255])),
+                    damage: None,
                 },
             )
             .unwrap();
-        scene.accept_channel(track_identity, ChannelGeneration::ONE, 1_024, 8).unwrap();
-        scene.mark_output_ready(track_identity, ChannelGeneration::ONE).unwrap();
-        let frame = Frame {
-            frame_id: 1,
-            pts_us: 0,
-            width: 1,
-            height: 1,
-            sar_num: 1,
-            sar_den: 1,
-            alpha_mode: ALPHA_STRAIGHT,
-            rgba: Arc::new(RgbaBuffer::new(vec![0_u8, 0, 0, 255])),
-            damage: None,
-        };
-        scene.publish_decoded_frame(track_identity, ChannelGeneration::ONE, frame).unwrap();
-        let generation = scene.surface_status(surface_identity).unwrap().generation;
+    }
 
-        // The frame that was composited against the current surface records normally.
+    fn bind_picture(scene: &SharedScene, owner: SessionIdentity) -> TrackIdentity {
+        let context = owner.context(1).unwrap();
+        let surface = context.surface(1).unwrap();
+        let track = surface.track(1).unwrap();
+        scene.register_session(owner, TargetGeneration::ONE).unwrap();
+        scene.create_surface(surface, definition(1, 1)).unwrap();
+        scene.create_track(track, timed_video_configuration()).unwrap();
+        scene.accept_channel(track, ChannelGeneration::ONE, 1_024, 8).unwrap();
+        publish_picture(scene, track, 1, 0);
         scene
-            .mark_presented(track_identity, ChannelGeneration::ONE, generation, 1, 0)
-            .expect("a frame composited against the live surface must record its presentation");
-
-        // A resize replaces the surface mapping. The frame still on screen belongs to the target
-        // that just went away.
-        let mut resized = definition(1, 1);
-        resized.logical_width = 20;
-        let status = scene.surface_status(surface_identity).unwrap();
-        scene
-            .update_surface(surface_identity, status.revision, status.generation, resized)
+            .activate_tracks(
+                surface,
+                SurfaceRevision::ONE,
+                &[(SLOT_PRIMARY_VIDEO, 1, ChannelGeneration::ONE, MILESTONE_OUTPUT_READY)],
+            )
             .unwrap();
-        assert_eq!(
-            scene.mark_presented(track_identity, ChannelGeneration::ONE, generation, 1, 0),
-            Err(PresentationRejection::Superseded("stale surface generation"))
-        );
+        scene.begin_transaction(context, 1).unwrap();
+        scene
+            .queue_node_create(
+                context,
+                1,
+                SceneNode {
+                    owning_context_id: 1,
+                    node_id: 1,
+                    surface_context_id: 1,
+                    surface_id: 1,
+                    geometry: vec![
+                        (0, Value::Unsigned(1)),
+                        (1, Value::Unsigned(0)),
+                        (2, Value::Unsigned(0)),
+                        (3, Value::Unsigned(1 << 32)),
+                        (4, Value::Unsigned(1 << 32)),
+                        (5, Value::Unsigned(1)),
+                    ],
+                    fit: Fit::Contain,
+                    linear_sampling: true,
+                    z_index: 0,
+                    visible: true,
+                    opacity: u16::MAX,
+                    clip: None,
+                },
+            )
+            .unwrap();
+        scene
+            .commit_transaction(context, 1, TargetGeneration::ONE, Some(SceneRevision::ZERO))
+            .unwrap();
+        track
+    }
 
-        // A newer frame under the current surface supersedes an older frame's acknowledgement too.
-        let current = scene.surface_status(surface_identity).unwrap().generation;
-        assert_eq!(
-            scene.mark_presented(track_identity, ChannelGeneration::ONE, current, 7, 0),
-            Err(PresentationRejection::Superseded("stale frame presentation"))
-        );
+    fn selected_picture(scene: &SharedScene, track: TrackIdentity) -> RenderItem {
+        scene.snapshot().items.iter().find(|item| item.track_key == track).unwrap().clone()
+    }
+
+    #[test]
+    fn a_submitted_picture_survives_later_publication_on_its_binding() {
+        let scene = SharedScene::for_test();
+        let track = bind_picture(&scene, session(6, 1));
+        let first = selected_picture(&scene, track);
+        publish_picture(&scene, track, 2, 42_000);
+        scene.mark_presented(&first).unwrap();
+        let status = scene.track_status(track).unwrap();
+        assert_eq!(status.last_presented_pts_us, Some(0));
+        assert_eq!(status.last_decoded_pts_us, Some(42_000));
+        assert_eq!(status.last_presentation_id, 1);
+
+        let final_picture = selected_picture(&scene, track);
+        scene.detach_channel(track, ChannelGeneration::ONE).unwrap();
+        assert!(matches!(scene.mark_presented(&first), Err(PresentationRejection::Superseded(_))));
+        scene.mark_presented(&final_picture).unwrap();
+        let status = scene.track_status(track).unwrap();
+        assert_eq!(status.last_presented_pts_us, Some(42_000));
+        assert_eq!(status.last_presentation_id, 2);
+    }
+
+    #[test]
+    fn receipt_invalidation_is_isolated_to_the_changed_binding() {
+        for change in ["flush", "advance", "resize", "slot", "recreate", "suspend"] {
+            let scene = SharedScene::for_test();
+            let owner = session(6, 1);
+            let track = bind_picture(&scene, owner);
+            let peer = bind_picture(&scene, session(7, 1));
+            let selected = selected_picture(&scene, track);
+            let peer_selected = selected_picture(&scene, peer);
+            publish_picture(&scene, peer, 2, 42_000);
+            let surface = track.surface();
+            let status = scene.surface_status(surface).unwrap();
+            match change {
+                "flush" => {
+                    scene.flush_playback(track, 2).unwrap();
+                    publish_picture(&scene, track, 1, 0);
+                },
+                "advance" => {
+                    let next = scene.advance_channel(track).unwrap().state.channel_generation;
+                    scene.accept_channel(track, next, 1_024, 8).unwrap();
+                    publish_picture(&scene, track, 1, 0);
+                },
+                "resize" => {
+                    let mut resized = definition(1, 1);
+                    resized.logical_width = 20;
+                    scene
+                        .update_surface(surface, status.revision, status.generation, resized)
+                        .unwrap();
+                },
+                "slot" => {
+                    let cleared = scene
+                        .activate_tracks(
+                            surface,
+                            status.revision,
+                            &[(SLOT_PRIMARY_VIDEO, 0, ChannelGeneration::ZERO, 0)],
+                        )
+                        .unwrap();
+                    scene
+                        .activate_tracks(
+                            surface,
+                            cleared.revision,
+                            &[(
+                                SLOT_PRIMARY_VIDEO,
+                                1,
+                                ChannelGeneration::ONE,
+                                MILESTONE_OUTPUT_READY,
+                            )],
+                        )
+                        .unwrap();
+                },
+                "recreate" => {
+                    scene.remove_session(owner);
+                    assert_eq!(bind_picture(&scene, owner), track);
+                },
+                "suspend" => scene.suspend_session(owner),
+                _ => unreachable!(),
+            }
+            assert!(
+                matches!(
+                    scene.mark_presented(&selected),
+                    Err(PresentationRejection::Superseded(_))
+                ),
+                "{change}"
+            );
+            assert_eq!(scene.track_status(track).unwrap().last_presentation_id, 0, "{change}");
+            scene.mark_presented(&peer_selected).unwrap();
+            let peer_status = scene.track_status(peer).unwrap();
+            assert_eq!(peer_status.last_presented_pts_us, Some(0), "{change}");
+            assert_eq!(peer_status.last_decoded_pts_us, Some(42_000), "{change}");
+            assert_eq!(peer_status.last_presentation_id, 1, "{change}");
+        }
     }
 
     #[test]
@@ -3173,50 +3330,9 @@ mod tests {
         let context = owner.context(1).unwrap();
         let surface_identity = context.surface(1).unwrap();
         let track_identity = surface_identity.track(1).unwrap();
-        let maximum_record_body = vivid_protocol::media::video_body_len(16).unwrap();
         scene.register_session(owner, TargetGeneration::ONE).unwrap();
         scene.create_surface(surface_identity, definition(1, 1)).unwrap();
-        scene
-            .create_track(
-                track_identity,
-                TrackConfiguration {
-                    direction: Default::default(),
-                    context_id: 1,
-                    surface_id: 1,
-                    track_id: 1,
-                    slot: SLOT_PRIMARY_VIDEO,
-                    mode: TrackMode::Timed,
-                    lane: LaneClass::Bulk,
-                    maximum_record_body,
-                    maximum_rate_millihertz: 30_000,
-                    maximum_encoded_bits_per_second: 1_000_000,
-                    maximum_records_per_second: 30,
-                    maximum_inflight_body_bytes: u64::from(maximum_record_body) * 2,
-                    kind: KindConfiguration::Video(VideoConfiguration {
-                        codec: "av1".into(),
-                        packetization: "av1-low-overhead-tu-v1".into(),
-                        extradata: vec![],
-                        coded_width: 1,
-                        coded_height: 1,
-                        profile: 0,
-                        level: 0,
-                        maximum_reorder_depth: 1,
-                        color_primaries: 1,
-                        transfer: 1,
-                        matrix: 0,
-                        signal_range: 1,
-                        aspect_numerator: 1,
-                        aspect_denominator: 1,
-                        maximum_access_unit_bytes: 16,
-                        codec_string: None,
-                        decoder_configuration: None,
-                    }),
-                    target_latency_us: 0,
-                    maximum_latency_us: 1_000_000,
-                    retained_pixel_charge: 1,
-                },
-            )
-            .unwrap();
+        scene.create_track(track_identity, timed_video_configuration()).unwrap();
         scene.accept_channel(track_identity, ChannelGeneration::ONE, 1_024, 8).unwrap();
         scene
             .publish_decoded_frame(

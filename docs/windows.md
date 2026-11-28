@@ -223,7 +223,7 @@ $env:LUA_LIB = (Resolve-Path target/overlay-test-tools/LuaJIT/src).Path
 $env:LUA_LIB_NAME = 'lua51'
 $env:LUA_INC = $env:LUA_LIB
 cargo build --manifest-path ../vivid_sdk/lua-bindings/Cargo.toml
-Copy-Item ../vivid_sdk/lua-bindings/target/debug/vivid_sdk_lua.dll ../vivid_sdk/lua/vivid_sdk.dll
+Copy-Item ../vivid_sdk/lua-bindings/target/debug/vivid_sdk.dll ../vivid_sdk/lua/vivid_sdk.dll
 Copy-Item target/overlay-test-tools/LuaJIT/src/luajit.exe target/overlay-test-tools/luajit.exe
 Copy-Item target/overlay-test-tools/LuaJIT/src/lua51.dll target/overlay-test-tools/lua51.dll
 cargo test -- --ignored --test-threads=1

@@ -332,15 +332,15 @@ const SCREENSHOT_READBACK_TIMEOUT: Duration = Duration::from_secs(5);
 /// message queue busy indefinitely, so neither `AboutToWait` nor a scheduled `Frame` user event is
 /// guaranteed to run promptly. Keyboard, IME, and focus events must also flush immediately on
 /// macOS and Windows. Staged keyboard events have not reached the child yet, while staged focus
-/// events have not updated IME state. Windows pointer events also update selection state. The
+/// events have not updated IME state. Focus changes affect desktop input authority on every host.
+/// Windows pointer events also update selection state. The
 /// native redraw request still coalesces outstanding paints.
 pub(crate) fn is_latency_sensitive_window_event(event: &WindowEvent) -> bool {
     match event {
         WindowEvent::MouseWheel { .. } => cfg!(any(target_os = "linux", target_os = "windows")),
+        WindowEvent::Focused(_) => true,
         #[cfg(any(target_os = "macos", windows))]
-        WindowEvent::KeyboardInput { is_synthetic: false, .. }
-        | WindowEvent::Ime(_)
-        | WindowEvent::Focused(_) => true,
+        WindowEvent::KeyboardInput { is_synthetic: false, .. } | WindowEvent::Ime(_) => true,
         #[cfg(windows)]
         WindowEvent::MouseInput { .. } | WindowEvent::CursorMoved { .. } => true,
         _ => false,
@@ -1047,8 +1047,6 @@ impl WindowContext {
 
         let redraw_requested =
             matches!(&event, WinitEvent::WindowEvent { event: WindowEvent::RedrawRequested, .. });
-        let focus_lost =
-            matches!(&event, WinitEvent::WindowEvent { event: WindowEvent::Focused(false), .. });
         let latency_sensitive_input = is_latency_sensitive_input(&event);
         let flush_staged_input = flushes_staged_input(&event);
 
@@ -1083,12 +1081,6 @@ impl WindowContext {
         let mut terminal = self.terminal.lock();
 
         let old_is_searching = self.search_state.history_index.is_some();
-
-        // Desktop §4: focus loss revokes the effective input grant, and nothing reinstates it
-        // when focus returns — the producer must issue a strictly greater epoch.
-        if focus_lost {
-            self.vivid_service.revoke_all_input(vivid_protocol::grant::reason::FOCUS_LOSS);
-        }
 
         let context = ActionContext {
             cursor_blink_timed_out: &mut self.cursor_blink_timed_out,
@@ -1399,6 +1391,7 @@ impl WindowContext {
     /// Apply keyboard focus selected by this window's native or offscreen host.
     #[cfg(any(unix, windows))]
     pub fn set_automation_focused(&mut self, focused: bool) {
+        self.vivid_service.set_desktop_input_focus(focused);
         self.terminal.lock().is_focused = focused;
     }
 
@@ -1668,6 +1661,7 @@ impl WindowContext {
         .map_err(|error| {
             IpcError::new("invalid_state", format!("failed to restart Vivid service: {error}"))
         })?;
+        new_service.set_desktop_input_focus(self.vivid_service.desktop_input_focused());
         configure_vivid_pty_environment(
             &mut pty_config.env,
             new_service.control_endpoint(),

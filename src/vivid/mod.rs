@@ -82,7 +82,7 @@ use crate::vivid::scene::{
     TrackWaitEvaluation, TrackWaitSatisfied,
 };
 pub use crate::vivid::target::DisplayGeometry;
-use crate::vivid::target::{DesktopTarget, PresentationTarget, TerminalTarget};
+use crate::vivid::target::{DesktopTarget, PresentationTarget, TargetChange, TerminalTarget};
 use crate::vivid::transport::{ReadShutdown, Reader, Writer};
 use vivid_protocol::lease::{AttemptDecision, SessionLeaseDefinition};
 
@@ -160,6 +160,8 @@ const NEED_KEYFRAME_DECODER_RESET: u64 = 2;
 const NEED_FULL_FRAME_NO_BASE: u64 = 1;
 
 struct SessionRuntime {
+    // Target generation and final-settle flag already sent on this control connection.
+    announced_target: Mutex<(u64, bool)>,
     resume_generation: u64,
     control_body_limit: u32,
     identity: SessionIdentity,
@@ -199,12 +201,45 @@ struct SessionRuntime {
     /// The lane's egress. Input events and revocations are queued here because they originate on
     /// the winit UI thread and on the session actor, neither of which may block on a producer.
     lane_egress: Mutex<Option<Arc<Egress>>>,
-    /// The desktop input grant, `desktop-input-v1`.
-    grant: Mutex<InputGrant>,
+    /// Effective grant and the physical transitions admitted under that grant.
+    desktop_input: Mutex<DesktopInput>,
     /// The bounded, coalescing observation queue, `observability-v1`.
     observations: Mutex<ObservationQueue>,
     /// Bounds what an anchor-marker flood can cost the PTY parser thread.
     markers: Mutex<MarkerAdmission>,
+}
+
+/// Desktop §7 defines 0x04–0xe7 keyboard usages and five pointer buttons.
+struct DesktopInput {
+    grant: InputGrant,
+    keys: [bool; 0xe8],
+    buttons: [bool; 5],
+}
+
+impl DesktopInput {
+    fn new() -> Self {
+        Self { grant: InputGrant::new(), keys: [false; 0xe8], buttons: [false; 5] }
+    }
+
+    fn clear_held(&mut self) {
+        self.keys.fill(false);
+        self.buttons.fill(false);
+    }
+
+    /// Return false if the event cannot continue the grant's transition history.
+    fn observe(&mut self, event: InputEvent) -> bool {
+        let (held, pressed) = match event {
+            InputEvent::Key { usage, pressed, .. } if (0x04..=0xe7).contains(&usage) => {
+                (&mut self.keys[usize::from(usage)], pressed)
+            },
+            InputEvent::PointerButton { button, pressed, .. } if button < 5 => {
+                (&mut self.buttons[usize::from(button)], pressed)
+            },
+            InputEvent::Key { .. } | InputEvent::PointerButton { .. } => return false,
+            _ => return true,
+        };
+        std::mem::replace(held, pressed) != pressed
+    }
 }
 
 /// Anchor markers admitted for verification per second, per session.
@@ -302,6 +337,7 @@ struct ServiceShared {
     actor_timeout_services: AtomicU64,
     trace: Mutex<trace::TraceJournal>,
     file_drops: Mutex<file_drop::FileDropManager>,
+    desktop_input_focused: AtomicBool,
     /// Whether this window offers `file-drop-path-v1` and types committed remote paths.
     remote_drop_paste: AtomicBool,
 }
@@ -633,6 +669,7 @@ impl VividService {
             actor_timeout_services: AtomicU64::new(0),
             trace: Mutex::new(trace::TraceJournal::default()),
             file_drops: Mutex::new(file_drop::FileDropManager::default()),
+            desktop_input_focused: AtomicBool::new(false),
             remote_drop_paste: AtomicBool::new(true),
         });
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -850,13 +887,12 @@ impl VividService {
         // to reach the new target before any producer can name it.
         self.scene.advance_target_generation(TargetGeneration::new(change.generation));
 
-        let body = target_change_body(&change);
         // This runs on the thread that draws the window. Queue the announcement rather than
         // writing it: one producer that has stopped reading its control replies would otherwise
         // block the redraw of every window.
         let sessions = lock(&self.shared.registry).sessions.values().cloned().collect::<Vec<_>>();
         for session in sessions {
-            if !session.post_control(messages::TARGET_CHANGED, 0, body.clone()) {
+            if !session.announce_target(self.scene.target().as_ref(), Some(&change)) {
                 log::debug!(
                     "could not queue TARGET_CHANGED for Vivid session {}",
                     session.identity.session_id()
@@ -1133,33 +1169,53 @@ impl VividService {
     pub fn send_input(&self, event: InputEvent) -> bool {
         let sessions = lock(&self.shared.registry).sessions.values().cloned().collect::<Vec<_>>();
         for session in sessions {
-            let tagged = {
-                let grant = lock(&session.grant);
-                grant.tag(event.class()).map(|tag| grant::event_payload(tag, &event))
-            };
-            let Some(payload) = tagged else {
+            let mut input = lock(&session.desktop_input);
+            let Some(tag) = input.grant.tag(event.class()) else {
                 continue;
             };
-            let surface_id = payload
-                .iter()
-                .find(|entry| entry.0 == 3)
-                .and_then(|entry| entry.1.as_u64())
-                .unwrap_or(0);
-            let Ok(body) = Envelope::new(0, payload).encode() else {
-                continue;
-            };
-            // The winit event loop calls this for every keystroke and pointer motion. Admission is
-            // the queue: core §7 makes a generation unrepeatable once an event is admitted, and a
-            // producer that stops draining its lane must lose input, not freeze the window.
-            if session.post_lane(event.record_type(), surface_id, body) {
-                // Core §7: once an event is admitted, this lane generation cannot be reopened.
+            let surface_id =
+                input.grant.active().expect("tag requires an active grant").binding.surface_id;
+            // Keep admission, reset and binding replies ordered on this session's lane.
+            if !input.observe(event) {
+                terminate_input(
+                    &session,
+                    &mut input,
+                    messages::INPUT_RESET,
+                    grant_reason::INJECTOR_FAILURE,
+                );
+                return true;
+            }
+            let payload = grant::event_payload(tag, &event);
+            if let Ok(body) = Envelope::new(0, payload).encode()
+                && session.post_lane(event.record_type(), surface_id, body)
+            {
                 if let Some(state) = lock(&session.lane).as_mut() {
                     state.note_input();
                 }
-                return true;
+            } else {
+                // If egress has already closed, the producer's lane-loss path releases held input.
+                terminate_input(
+                    &session,
+                    &mut input,
+                    messages::INPUT_RESET,
+                    grant_reason::INJECTOR_FAILURE,
+                );
             }
+            // A transition belonging to a desktop must never fall through to another session or the PTY.
+            return true;
         }
         false
+    }
+
+    pub(crate) fn desktop_input_focused(&self) -> bool {
+        self.shared.desktop_input_focused.load(Ordering::Acquire)
+    }
+
+    /// Revoke on focus loss. Regaining focus only permits a new binding request.
+    pub(crate) fn set_desktop_input_focus(&self, focused: bool) {
+        if self.shared.desktop_input_focused.swap(focused, Ordering::AcqRel) && !focused {
+            self.revoke_all_input(grant_reason::FOCUS_LOSS);
+        }
     }
 
     /// Revoke input on every session, for a focus or policy transition the window observed.
@@ -1304,6 +1360,35 @@ impl VividService {
 impl SessionRuntime {
     fn supports(&self, profile: &str) -> bool {
         self.accepted_profiles.binary_search_by(|value| value.as_str().cmp(profile)).is_ok()
+    }
+
+    /// Queue a pending resize, or explicitly re-announce the current target for a stale commit.
+    fn announce_target(
+        &self,
+        target: &dyn PresentationTarget,
+        pending: Option<&TargetChange>,
+    ) -> bool {
+        let mut announced = lock(&self.announced_target);
+        // Sample a requested snapshot under the same lock as posting broadcasts. This keeps
+        // a concurrent draw from announcing a newer generation ahead of the stale-commit reply.
+        let snapshot;
+        let change = match pending {
+            Some(change) => change,
+            None => {
+                snapshot = target.current_target();
+                &snapshot
+            },
+        };
+        let position =
+            target_position(target.profile_name(), change.generation, &change.descriptor);
+        if pending.is_some() && position <= *announced {
+            return true;
+        }
+        if !self.post_control(messages::TARGET_CHANGED, 0, target_change_body(change)) {
+            return false;
+        }
+        *announced = position;
+        true
     }
 
     /// Queue one record on the session's control connection.
@@ -1768,7 +1853,7 @@ fn actor_wait_timeout(
         .map(|deadline| deadline.saturating_duration_since(now));
 
     let monotonic_now = clock::from_instant(now);
-    let renewal_timeout = lock(&session.grant).active().and_then(|active| {
+    let renewal_timeout = lock(&session.desktop_input).grant.active().and_then(|active| {
         active.watchdog_deadline.checked_sub_micros(active.watchdog_timeout_us / 2).map(
             |deadline| {
                 Duration::from_micros(
@@ -2154,14 +2239,6 @@ enum Principal {
     },
 }
 
-/// The session tag inside an encoded `WELCOME`.
-///
-/// An exact activation or resume retry returns the first attempt's bytes, so the tag the producer
-/// will actually see is the one in those bytes and not the candidate this attempt generated.
-fn session_tag_of(welcome: &[u8]) -> Option<[u8; messages::SESSION_TAG_BYTES]> {
-    Welcome::decode(welcome).ok().map(|(_, welcome)| welcome.session_tag)
-}
-
 fn fail_authentication(writer: &Arc<Writer>, request_id: u64, diagnostic: &str) -> io::Error {
     // Uniform response and diagnostic: which of "no such lease" and "wrong secret" happened is
     // not something an unauthenticated caller gets to learn.
@@ -2425,13 +2502,14 @@ fn establish_root_session(
     let (keys, anchor_key) = auth::derive_session_keys(&prk, session_id, 0, &session_tag);
 
     let observation_capacity = contract.get(Resource::ObservationQueueEntries);
+    let initial_target = target.current_target();
     let mut welcome = Welcome {
         session_id,
         session_tag,
         root_context_id: root_context.context_id(),
-        target_generation: target.generation(),
+        target_generation: initial_target.generation,
         target_profile: target.profile_name().into(),
-        target_descriptor: target.descriptor(),
+        target_descriptor: initial_target.descriptor,
         accepted_profiles: accepted,
         maximum_control_body: hello.maximum_control_body.min(if web_carrier {
             vivid_protocol::web::MAX_CONTROL_RECORD_BODY
@@ -2519,7 +2597,9 @@ fn establish_root_session(
                 },
                 &[0; 32],
             );
-            let decided_tag = session_tag_of(&decided_welcome).unwrap_or(session_tag);
+            // Use the original target snapshot and session tag on an exact WELCOME replay.
+            welcome = Welcome::decode(&decided_welcome)?.1;
+            let decided_tag = welcome.session_tag;
             let (keys, anchor_key) =
                 auth::derive_session_keys(&prk, decided_session, 0, &decided_tag);
             (decided_session, decided_tag, keys, anchor_key, decided_welcome)
@@ -2565,7 +2645,9 @@ fn establish_root_session(
                 },
                 &[0; 32],
             );
-            let decided_tag = session_tag_of(&decided_welcome).unwrap_or(session_tag);
+            // Use the original target snapshot and session tag on an exact WELCOME replay.
+            welcome = Welcome::decode(&decided_welcome)?.1;
+            let decided_tag = welcome.session_tag;
             let (keys, anchor_key) =
                 auth::derive_session_keys(&prk, decided_session, generation, &decided_tag);
             (decided_session, decided_tag, keys, anchor_key, decided_welcome)
@@ -2576,6 +2658,11 @@ fn establish_root_session(
     if matches!(principal, Principal::Root) {
         registry.root_nonces.insert(hello.client_nonce, Instant::now() + Duration::from_secs(300));
     }
+    let announced_target = target_position(
+        &welcome.target_profile,
+        welcome.target_generation,
+        &welcome.target_descriptor,
+    );
     if let Err(error) = writer.write_record(messages::WELCOME, 0, &welcome_body) {
         if let Principal::Lease { key, .. } | Principal::Resume { key, .. } = &principal
             && let Some(lease) = registry.leases.get_mut(key)
@@ -2594,6 +2681,7 @@ fn establish_root_session(
             .map_err(|_| io::Error::other("lease WELCOME commitment failed"))?;
     }
     let runtime = Arc::new(SessionRuntime {
+        announced_target: Mutex::new(announced_target),
         resume_generation: welcome.resume_generation,
         control_body_limit: welcome
             .maximum_control_body
@@ -2624,7 +2712,7 @@ fn establish_root_session(
         lane: Mutex::new(None),
         lane_writer: Mutex::new(None),
         lane_egress: Mutex::new(None),
-        grant: Mutex::new(InputGrant::new()),
+        desktop_input: Mutex::new(DesktopInput::new()),
         observations: Mutex::new(ObservationQueue::new(observation_capacity)),
         markers: Mutex::new(MarkerAdmission::new(Instant::now())),
     });
@@ -3557,16 +3645,7 @@ fn dispatch_control(
                     // error on this ordered connection, which is what lets the producer re-plan
                     // and commit again instead of failing.
                     let target = shared.scene.target();
-                    let current = crate::vivid::target::TargetChange {
-                        descriptor: target.descriptor(),
-                        generation: target.generation(),
-                        reason: 0,
-                    };
-                    if !session.post_control(
-                        messages::TARGET_CHANGED,
-                        0,
-                        target_change_body(&current),
-                    ) {
+                    if !session.announce_target(target.as_ref(), None) {
                         log::debug!("could not re-announce the target for a stale commit");
                     }
                     return Err(ControlError::stale_target());
@@ -5836,33 +5915,43 @@ fn handle_lane(
 
 /// Answer one `SET_INPUT_BINDING` under the presenter's current eligibility.
 fn apply_input_binding(
-    scene: &SharedScene,
+    shared: &ServiceShared,
     session: &Arc<SessionRuntime>,
+    request_id: u64,
     binding: &InputBinding,
-) -> io::Result<Vec<u8>> {
-    let eligibility = input_eligibility(scene, session, binding);
-    let mut grant = lock(&session.grant);
-    let outcome = grant.apply(binding, &eligibility, clock::now());
-    if outcome.is_err() {
+) -> io::Result<()> {
+    let mut eligibility = input_eligibility(shared, session, binding);
+    let mut input = lock(&session.desktop_input);
+    // Scene and context inspection can take other locks. Recheck focus at admission so a
+    // concurrent focus loss cannot grant from the earlier snapshot after revocation finishes.
+    eligibility.focused &= shared.desktop_input_focused.load(Ordering::Acquire);
+    let Ok(outcome) = input.grant.apply(binding, &eligibility, clock::now()) else {
         // A lower epoch, or the same epoch with different bytes, is `BAD_STATE` (desktop §5.1).
-        return protocol_error(
-            0,
+        let body = protocol_error(
+            request_id,
             messages::ERROR_BAD_STATE,
             false,
             "input binding epoch is stale or inconsistent",
-        );
+        )?;
+        session.post_lane(messages::ERROR, binding.surface_id, body);
+        return Ok(());
+    };
+    if outcome != grant::GrantOutcome::ExactRetry {
+        input.clear_held();
     }
-    drop(grant);
-    session.wake_actor();
-    let grant = lock(&session.grant);
-    Envelope::new(0, grant.bound_payload(binding.producer_epoch.get()))
+    // Queue the reply before a renewal or revocation can observe the new grant.
+    let body = Envelope::new(request_id, input.grant.bound_payload(binding.producer_epoch.get()))
         .encode()
-        .map_err(io::Error::other)
+        .map_err(io::Error::other)?;
+    session.post_lane(messages::INPUT_BOUND, binding.surface_id, body);
+    drop(input);
+    session.wake_actor();
+    Ok(())
 }
 
 /// Gather the presenter's eligibility for a binding, desktop §5.1.
 fn input_eligibility(
-    scene: &SharedScene,
+    shared: &ServiceShared,
     session: &Arc<SessionRuntime>,
     binding: &InputBinding,
 ) -> Eligibility {
@@ -5871,17 +5960,15 @@ fn input_eligibility(
         .context(binding.context_id)
         .ok()
         .and_then(|context| context.surface(binding.surface_id).ok());
-    let status = identity.and_then(|identity| scene.surface_status(identity));
+    let status = identity.and_then(|identity| shared.scene.surface_status(identity));
     let capability_mask =
         status.as_ref().and_then(|status| desktop_capability_mask(&status.definition)).unwrap_or(0);
-    let presented = identity.is_some_and(|identity| scene.surface_has_presented(identity));
+    let presented = identity.is_some_and(|identity| shared.scene.surface_has_presented(identity));
     let may_receive_input = lock(&session.contexts)
         .get(&binding.context_id)
         .is_some_and(|context| context.operation_classes & OP_DESKTOP_INPUT != 0);
     Eligibility {
-        // Vivido has no separate consent UI yet, and a window that is presenting is the focus
-        // signal it has; both become real inputs when the desktop window mode grows a UI.
-        focused: true,
+        focused: shared.desktop_input_focused.load(Ordering::Acquire),
         consented: true,
         surface_present: status.as_ref().is_some_and(|status| status.lifecycle == 1),
         surface_generation: status
@@ -5907,26 +5994,31 @@ fn desktop_capability_mask(definition: &SurfaceDefinition) -> Option<u64> {
 
 /// Revoke a session's grant and tell the producer, if there was one to revoke.
 fn revoke_input(session: &Arc<SessionRuntime>, reason: u64) {
-    let payload = lock(&session.grant).revoke(reason);
-    let Some(payload) = payload else {
-        return;
-    };
-    let surface_id =
-        payload.iter().find(|entry| entry.0 == 3).and_then(|entry| entry.1.as_u64()).unwrap_or(0);
-    // Focus loss revokes from the winit UI thread; lane loss revokes from the session actor.
-    // Neither may block, and the grant above is already revoked locally either way, so a producer
-    // that is not reading cannot keep a stale grant alive.
-    if let Ok(body) = Envelope::new(0, payload).encode() {
-        session.post_lane(messages::INPUT_REVOKED, surface_id, body);
+    terminate_input(session, &mut lock(&session.desktop_input), messages::INPUT_REVOKED, reason);
+}
+
+fn terminate_input(
+    session: &SessionRuntime,
+    input: &mut DesktopInput,
+    record_type: u16,
+    reason: u64,
+) {
+    let Some(active) = input.grant.active() else { return };
+    let surface_id = active.binding.surface_id;
+    if let Some(payload) = input.grant.revoke(reason) {
+        input.clear_held();
+        if let Ok(body) = Envelope::new(0, payload).encode() {
+            session.post_lane(record_type, surface_id, body);
+        }
     }
 }
 
 /// Send any renewal that has fallen due, desktop §6.
 fn service_input_renewal(session: &Arc<SessionRuntime>) {
-    let renewal = {
-        let mut grant = lock(&session.grant);
-        grant.due_renewal(clock::now()).and_then(|renewal| grant.renewal_payload(renewal))
-    };
+    let mut input = lock(&session.desktop_input);
+    let grant = &mut input.grant;
+    let renewal =
+        grant.due_renewal(clock::now()).and_then(|renewal| grant.renewal_payload(renewal));
     let Some(payload) = renewal else {
         return;
     };
@@ -5998,8 +6090,7 @@ fn serve_lane(
                         "invalid SET_INPUT_BINDING",
                     ));
                 };
-                let body = apply_input_binding(&shared.scene, session, &binding)?;
-                session.post_lane(messages::INPUT_BOUND, binding.surface_id, body);
+                apply_input_binding(shared, session, envelope.request_id, &binding)?;
             },
             _ => {
                 // Ordinary input events travel presenter-to-producer, so a producer sending one is
@@ -6410,6 +6501,21 @@ fn presenter_contract() -> ResourceContract {
         contract.set(resource, value);
     }
     contract
+}
+
+// Both target profiles order an unsettled descriptor before the final settle of that generation.
+fn target_position(
+    profile: &str,
+    generation: u64,
+    descriptor: &messages::PayloadMap,
+) -> (u64, bool) {
+    let key = if profile == registry::DESKTOP_SURFACE { 5 } else { 6 };
+    let settled = descriptor
+        .iter()
+        .find(|(id, _)| *id == key)
+        .and_then(|(_, value)| value.as_bool())
+        .expect("presenter target descriptor has a settle flag");
+    (generation, settled)
 }
 
 /// Encode one `TARGET_CHANGED` body for the given target, announcement or re-announcement alike.
@@ -7322,12 +7428,14 @@ mod tests {
         binding
     }
 
-    /// Play the receiver for one offer: accept it, read every byte, and commit at `committed`.
-    /// Returns the drop id and the bytes received.
-    fn receive_one(session: &vivid_sdk::Session, committed: &str) -> (u64, Vec<u8>) {
-        use vivid_protocol::file_drop::{FileResult, FileResultCode};
+    fn open_offered_file(
+        session: &vivid_sdk::Session,
+        record_body: u32,
+        body_credit: u64,
+        records: u64,
+    ) -> (vivid_protocol::file_drop::FileDropOffer, u64, vivid_sdk::IncomingFileTransfer) {
         use vivid_protocol::revision::FileTransferGeneration;
-        use vivid_sdk::{AcceptFileDrop, IncomingFileTransferEvent, IncomingFileTransferRequest};
+        use vivid_sdk::{AcceptFileDrop, IncomingFileTransferRequest};
 
         let deadline = Instant::now() + Duration::from_secs(10);
         let offer = loop {
@@ -7344,14 +7452,14 @@ mod tests {
                     binding: offer.binding,
                     transfer_id,
                     transfer_generation: FileTransferGeneration::ONE,
-                    maximum_record_body: 64 * 1024,
-                    initial_maximum_body_bytes: 1 << 20,
-                    initial_maximum_records: 32,
+                    maximum_record_body: record_body,
+                    initial_maximum_body_bytes: body_credit,
+                    initial_maximum_records: records,
                 },
                 &RequestMetadata::default(),
             )
             .unwrap();
-        let mut channel = session
+        let channel = session
             .open_incoming_file_transfer(IncomingFileTransferRequest {
                 context_id: offer.binding.context_id,
                 surface_id: offer.binding.surface_id,
@@ -7363,11 +7471,22 @@ mod tests {
                 transfer_generation: FileTransferGeneration::ONE,
                 resume_offset: 0,
                 declared_length: offer.declared_length,
-                maximum_record_body: 64 * 1024,
-                maximum_body_bytes: 1 << 20,
-                maximum_records: 32,
+                maximum_record_body: record_body,
+                maximum_body_bytes: body_credit,
+                maximum_records: records,
             })
             .unwrap();
+        (offer, transfer_id, channel)
+    }
+
+    /// Play the receiver for one offer: accept it, read every byte, and commit at `committed`.
+    /// Returns the drop id and the bytes received.
+    fn receive_one(session: &vivid_sdk::Session, committed: &str) -> (u64, Vec<u8>) {
+        use vivid_protocol::file_drop::{FileResult, FileResultCode};
+        use vivid_protocol::revision::FileTransferGeneration;
+        use vivid_sdk::IncomingFileTransferEvent;
+
+        let (offer, transfer_id, mut channel) = open_offered_file(session, 64 * 1024, 1 << 20, 32);
         let mut received = Vec::new();
         loop {
             match channel.read_event().unwrap() {
@@ -8201,7 +8320,7 @@ mod tests {
     #[test]
     fn target_descriptor_advertises_anchor_v3() {
         let target = TerminalTarget::new(test_geometry()).unwrap();
-        assert_eq!(target.descriptor()[7].1.as_u64(), Some(3));
+        assert_eq!(target.current_target().descriptor[7].1.as_u64(), Some(3));
     }
 
     /// A window resize has to reach producers. The startup geometry is only correct until the
@@ -8223,6 +8342,9 @@ mod tests {
         };
         let generation = service.update_metrics(resized).expect("a resize is a new generation");
         assert_eq!(generation, 2);
+        // This producer's WELCOME already carries the unsettled geometry queued for the draw.
+        let mut joining = connect(&service);
+        assert_eq!(descriptor_summary(&joining.info().target_descriptor), (155, 58, false));
 
         service.flush_display_change(None);
         let announced = next_target_change(&live);
@@ -8234,6 +8356,9 @@ mod tests {
         let settled = next_target_change(&live);
         assert_eq!(descriptor_summary(&settled), (155, 58, true));
         assert_eq!(settled[9].1.as_u64(), Some(generation));
+        let first_change = next_target_change(&joining);
+        joining.apply_target_changed(&first_change).unwrap();
+        assert_eq!(descriptor_summary(&joining.info().target_descriptor), (155, 58, true));
 
         let later = connect(&service);
         assert_eq!(descriptor_summary(&later.info().target_descriptor), (155, 58, true));
@@ -9601,7 +9726,9 @@ mod tests {
 
     fn desktop_service() -> io::Result<VividService> {
         let target = Arc::new(DesktopTarget::new(test_geometry()).unwrap());
-        VividService::start_with_target(target, Arc::new(|_| {}))
+        let service = VividService::start_with_target(target, Arc::new(|_| {}))?;
+        service.set_desktop_input_focus(true);
+        Ok(service)
     }
 
     fn connect_desktop(service: &VividService) -> vivid_sdk::Session {
@@ -10743,8 +10870,14 @@ mod tests {
             lane_live: true,
             may_receive_input: true,
         };
-        lock(&child_runtime.grant).apply(&binding, &eligibility, clock::now()).unwrap();
-        assert_eq!(lock(&child_runtime.grant).state(), vivid_protocol::grant::STATE_ENABLED);
+        lock(&child_runtime.desktop_input)
+            .grant
+            .apply(&binding, &eligibility, clock::now())
+            .unwrap();
+        assert_eq!(
+            lock(&child_runtime.desktop_input).grant.state(),
+            vivid_protocol::grant::STATE_ENABLED
+        );
 
         drop(child);
 
@@ -10763,11 +10896,12 @@ mod tests {
 
         // Security §7.1: the suspension released input first, revoking the armed grant under
         // the suspension reason.
-        let grant = lock(&child_runtime.grant);
+        let input = lock(&child_runtime.desktop_input);
+        let grant = &input.grant;
         assert!(grant.active().is_none(), "suspension deactivates the input grant");
         assert_eq!(grant.state(), vivid_protocol::grant::STATE_DISABLED);
         assert_eq!(grant.reason(), grant_reason::SUSPENSION);
-        drop(grant);
+        drop(input);
 
         let mut resumed =
             RawClient::resume(&service, context_id, 11, child_session, 0, &resume_key).unwrap();
@@ -11044,8 +11178,9 @@ mod tests {
             epoch: u64,
             surface_generation: u64,
         ) -> io::Result<messages::PayloadMap> {
+            let request_id = self.sequence + 1;
             let body = Envelope::new(
-                0,
+                request_id,
                 vec![
                     (0, Value::Unsigned(epoch)),
                     (1, Value::Unsigned(context_id)),
@@ -11067,10 +11202,19 @@ mod tests {
                 &body,
             )?;
             let record = self.read()?;
+            let reply = messages::decode_control(&record.body)?;
+            if reply.request_id != request_id {
+                return Err(io::Error::other("input binding reply lost its request ID"));
+            }
+            if record.record_type == messages::ERROR {
+                return Err(io::Error::other(
+                    messages::parse_error_reply(&record.body)?.diagnostic,
+                ));
+            }
             if record.record_type != messages::INPUT_BOUND {
                 return Err(io::Error::other("expected INPUT_BOUND"));
             }
-            Ok(messages::decode_control(&record.body).map_err(io::Error::other)?.payload)
+            Ok(reply.payload)
         }
 
         fn ping(&mut self) -> io::Result<()> {
@@ -11123,6 +11267,11 @@ mod tests {
             "the grant is narrowed to the surface capability mask"
         );
         assert_eq!(field(&granted, 8), Some(vivid_protocol::grant::DEFAULT_WATCHDOG_US));
+        assert_eq!(
+            lane.bind(context_id, surface.id(), 1, 1).unwrap_err().to_string(),
+            "input binding epoch is stale or inconsistent"
+        );
+        assert_eq!(lane.bind(context_id, surface.id(), 2, 1).unwrap(), granted);
 
         // An event now reaches the producer, carrying the complete binding tuple.
         assert!(service.send_input(vivid_protocol::input::InputEvent::Key {
@@ -11311,7 +11460,7 @@ mod tests {
         for usage in 0..(actor::EGRESS_CAPACITY as u32 * 4) {
             service.send_input(vivid_protocol::input::InputEvent::Key {
                 binding: zero_tuple(),
-                usage: 0x04 + (usage % 8) as u16,
+                usage: 0x04 + ((usage / 2) % 8) as u16,
                 pressed: usage % 2 == 0,
             });
         }
@@ -11455,10 +11604,9 @@ mod tests {
                 &RequestMetadata::default(),
             )
             .unwrap();
-        service
-            .scene
-            .mark_presented(identity, ChannelGeneration::ONE, surface.generation(), 1, 0)
-            .unwrap();
+        let snapshot = service.scene.snapshot();
+        let item = snapshot.items.iter().find(|item| item.track_key == identity).unwrap();
+        service.scene.mark_presented(item).unwrap();
         drop(track);
     }
 
@@ -11673,4 +11821,5 @@ mod tests {
     }
     include!("audit_regressions.rs");
     include!("playback_regressions.rs");
+    include!("desktop_input_regressions.rs");
 }

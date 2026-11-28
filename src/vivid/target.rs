@@ -121,8 +121,8 @@ pub trait PresentationTarget: Send + Sync + 'static {
     /// terminal returns its cell size; a desktop target returns one.
     fn placement_scale(&self, size: &SizeInfo) -> (f32, f32);
 
-    /// The target descriptor for `WELCOME` key 5.
-    fn descriptor(&self) -> PayloadMap;
+    /// Capture a descriptor and generation together for WELCOME or a stale-commit reply.
+    fn current_target(&self) -> TargetChange;
 
     /// The current target generation.
     fn generation(&self) -> u64;
@@ -296,9 +296,13 @@ impl PresentationTarget for TerminalTarget {
         (size.cell_width(), size.cell_height())
     }
 
-    fn descriptor(&self) -> PayloadMap {
+    fn current_target(&self) -> TargetChange {
         let current = *self.current.lock().expect("terminal metrics");
-        Self::descriptor_for(current.geometry, current.settled)
+        TargetChange {
+            descriptor: Self::descriptor_for(current.geometry, current.settled),
+            generation: current.generation,
+            reason: 0,
+        }
     }
 
     fn generation(&self) -> u64 {
@@ -475,8 +479,13 @@ impl PresentationTarget for DesktopTarget {
         (1.0, 1.0)
     }
 
-    fn descriptor(&self) -> PayloadMap {
-        self.state.lock().expect("desktop target").current().encode()
+    fn current_target(&self) -> TargetChange {
+        let state = self.state.lock().expect("desktop target");
+        TargetChange {
+            descriptor: state.current().encode(),
+            generation: state.generation().get(),
+            reason: 0,
+        }
     }
 
     fn generation(&self) -> u64 {

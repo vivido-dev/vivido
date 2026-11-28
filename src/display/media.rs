@@ -536,13 +536,7 @@ impl VividMediaRenderer {
         if let Some(scene) = &scene {
             for (item_index, _) in &self.rendered {
                 let item = &items[*item_index];
-                match scene.mark_presented(
-                    item.track_key,
-                    item.channel_generation,
-                    item.surface_generation,
-                    item.frame.frame_id,
-                    item.frame.pts_us,
-                ) {
+                match scene.mark_presented(item) {
                     Ok(()) => {},
                     // Every resize supersedes frames already in flight. Reporting that as a
                     // presenter problem puts a warning on screen for ordinary window movement.

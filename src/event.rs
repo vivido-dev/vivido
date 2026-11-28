@@ -7180,6 +7180,7 @@ impl input::Processor<EventProxy, ActionContext<'_, Notifier, EventProxy>> {
                     },
                     WindowEvent::Touch(touch) => self.touch(touch),
                     WindowEvent::Focused(is_focused) => {
+                        self.ctx.vivid_service.set_desktop_input_focus(is_focused);
                         self.ctx.vivid_service.overlay_focus(is_focused);
                         self.ctx.terminal.is_focused = is_focused;
 

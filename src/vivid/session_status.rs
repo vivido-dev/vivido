@@ -27,7 +27,8 @@ pub(super) fn query(
         })
         .collect();
     let disabled = {
-        let grant = lock(&session.grant);
+        let input = lock(&session.desktop_input);
+        let grant = &input.grant;
         grant.active().is_none() || grant.watchdog_expired(clock::now())
     };
     let snapshot = shared
