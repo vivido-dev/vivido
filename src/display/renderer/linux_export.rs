@@ -26,7 +26,7 @@ impl Submitter {
         let running = Arc::new(());
         #[cfg(test)]
         let worker = Arc::downgrade(&running);
-        std::thread::Builder::new().name("vivido-dmabuf-submit".into()).spawn(move || {
+        dmabuf::spawn_worker("vivido-dmabuf-submit", move || {
             for submit in receive {
                 submit();
             }

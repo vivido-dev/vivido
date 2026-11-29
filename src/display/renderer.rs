@@ -1591,8 +1591,20 @@ fn offscreen_device() -> Result<(wgpu::Device, wgpu::Queue), Error> {
     #[cfg(all(windows, feature = "gpu-sharing"))]
     static INSTANCE: LazyLock<wgpu::Instance> =
         LazyLock::new(|| create_window_render_context().instance);
-    #[cfg(not(all(windows, feature = "gpu-sharing")))]
+    #[cfg(target_os = "linux")]
+    static INSTANCE: LazyLock<wgpu::Instance> = LazyLock::new(|| {
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = descriptor.backends.with_env();
+        wgpu::Instance::new(descriptor)
+    });
+    #[cfg(not(any(target_os = "linux", all(windows, feature = "gpu-sharing"))))]
     static INSTANCE: LazyLock<wgpu::Instance> = LazyLock::new(wgpu::Instance::default);
+    // Concurrent Vulkan adapter inspection and logical-device creation can crash
+    // the proprietary NVIDIA driver. Serialize setup without sharing pane devices.
+    #[cfg(target_os = "linux")]
+    static DEVICE_SETUP: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    #[cfg(target_os = "linux")]
+    let _setup = DEVICE_SETUP.lock();
     let instance = &*INSTANCE;
 
     let mut attempts = Vec::new();
