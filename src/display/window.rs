@@ -126,8 +126,6 @@ struct HeadlessWindow {
     fullscreen: Cell<bool>,
     theme: Cell<Option<Theme>>,
     embedded: bool,
-    #[cfg(target_os = "linux")]
-    attention_owner: std::sync::Weak<WinitWindow>,
 }
 
 impl HeadlessWindow {
@@ -142,8 +140,6 @@ impl HeadlessWindow {
             fullscreen: Cell::new(false),
             theme: Cell::new(theme),
             embedded,
-            #[cfg(target_os = "linux")]
-            attention_owner: std::sync::Weak::new(),
         }
     }
 }
@@ -202,7 +198,7 @@ impl Backend {
 ///
 /// Wraps the underlying windowing library to provide a stable API in Vivido. A window is either
 /// backed by the windowing system or, in headless mode, by nothing at all: it owns its geometry
-/// directly. An embedded Wayland pane can request attention through its owning toplevel.
+/// directly. A hosted pane can request attention through its owning toplevel.
 pub struct Window {
     /// Flag tracking that we have a frame we can draw.
     pub has_frame: bool,
@@ -220,6 +216,9 @@ pub struct Window {
 
     /// Whether top-level window management belongs to an embedding chrome.
     hosted: bool,
+
+    #[cfg(any(target_os = "linux", windows))]
+    attention_owner: Option<std::sync::Weak<WinitWindow>>,
 
     /// Current window title.
     title: String,
@@ -363,6 +362,8 @@ impl Window {
             scale_factor,
             backend: Backend::Winit(window),
             hosted,
+            #[cfg(any(target_os = "linux", windows))]
+            attention_owner: None,
             ime_inhibitor: Default::default(),
             ime_cursor_area: Cell::new(None),
             terminal_ime_area: Cell::new(None),
@@ -417,6 +418,8 @@ impl Window {
             scale_factor,
             backend: Backend::Headless(headless),
             hosted: false,
+            #[cfg(any(target_os = "linux", windows))]
+            attention_owner: None,
             ime_inhibitor: Default::default(),
             ime_cursor_area: Cell::new(None),
             terminal_ime_area: Cell::new(None),
@@ -453,6 +456,8 @@ impl Window {
             scale_factor,
             backend: Backend::Headless(embedded),
             hosted: true,
+            #[cfg(any(target_os = "linux", windows))]
+            attention_owner: None,
             ime_inhibitor: Default::default(),
             ime_cursor_area: Cell::new(None),
             terminal_ime_area: Cell::new(None),
@@ -769,33 +774,49 @@ impl Window {
         }
     }
 
-    /// Route this embedded pane's bell to its owning Wayland toplevel.
-    #[cfg(target_os = "linux")]
+    /// Route this hosted pane's bell to its owning toplevel.
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn set_attention_owner(&mut self, owner: &Arc<WinitWindow>) {
-        if let Backend::Headless(pane) = &mut self.backend {
-            pane.attention_owner = Arc::downgrade(owner);
+        self.attention_owner = Some(Arc::downgrade(owner));
+    }
+
+    fn attention_window(&self, is_urgent: bool) -> Option<Arc<WinitWindow>> {
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(owner) = &self.attention_owner {
+            let owner = owner.upgrade()?;
+            #[cfg(target_os = "linux")]
+            if !is_urgent || owner.has_focus() {
+                // Wayland clears urgency when the toplevel gains focus.
+                return None;
+            }
+            #[cfg(windows)]
+            if is_urgent && is_foreground_window(&owner) {
+                return None;
+            }
+            return Some(owner);
         }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        let _ = is_urgent;
+        self.backend.winit().cloned()
     }
 
     /// Request or clear the platform's user-attention indication.
     pub fn set_urgent(&self, is_urgent: bool) {
-        let window = match &self.backend {
-            Backend::Winit(window) => Arc::clone(window),
-            #[cfg(target_os = "linux")]
-            Backend::Headless(pane) => match pane.attention_owner.upgrade() {
-                // The compositor clears urgency when the toplevel gains focus.
-                // A background tab must not raise urgency on an already focused window.
-                Some(owner) if is_urgent && !owner.has_focus() => owner,
-                _ => return,
-            },
-            #[cfg(not(target_os = "linux"))]
-            Backend::Headless(_) => return,
-        };
+        let Some(window) = self.attention_window(is_urgent) else { return };
         let attention = if is_urgent { Some(UserAttentionType::Critical) } else { None };
 
         window.request_user_attention(attention);
         if is_urgent {
             log::debug!(target: "vivido::attention", "Requested critical native attention");
+        }
+    }
+
+    /// Request attention for a bell from an unfocused terminal.
+    pub(crate) fn request_bell_attention(&self, terminal_focused: bool) {
+        #[cfg(windows)]
+        let terminal_focused = terminal_focused && self.attention_owner.is_none();
+        if !terminal_focused {
+            self.set_urgent(true);
         }
     }
 
@@ -1242,6 +1263,18 @@ bitflags! {
 ///
 /// Vivido paints the macOS title bar with the terminal background, so AppKit's title text and
 /// window buttons have to follow that color rather than the desktop's own appearance.
+#[cfg(windows)]
+fn is_foreground_window(window: &WinitWindow) -> bool {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+    let Ok(handle) = window.window_handle() else { return false };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else { return false };
+    // The chrome can own the foreground while its child has keyboard focus.
+    // SAFETY: This query borrows no memory; the returned handle is only compared.
+    unsafe { GetForegroundWindow() == handle.hwnd.get() as HWND }
+}
+
 #[cfg(target_os = "macos")]
 fn decorations_theme(background: Rgb) -> Theme {
     if background.brightness() < 0.5 { Theme::Dark } else { Theme::Light }

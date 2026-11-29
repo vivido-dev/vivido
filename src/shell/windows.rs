@@ -45,14 +45,10 @@ impl PaneHost for NativePaneHost {
         cwd: &Path,
         terminal_options: &TerminalOptions,
     ) -> Result<WindowId, Box<dyn Error>> {
-        // SAFETY: the host retains the parent window until every child pane is destroyed.
-        let parent = unsafe { ParentWindowHandle::new(self.chrome.window_handle()?.as_raw()) };
         let mut options = WindowOptions::default();
         options.terminal_options = terminal_options.clone();
-        options.no_activate = true;
-        options.parent_window = Some(parent);
         options.terminal_options.working_directory = Some(cwd.to_owned());
-        processor.create_hosted_pane(crate::LoopHandle::Winit(event_loop), options)
+        self.create_pane_with_options(processor, event_loop, options)
     }
 
     fn create_pane_with_options(
@@ -65,7 +61,10 @@ impl PaneHost for NativePaneHost {
         let parent = unsafe { ParentWindowHandle::new(self.chrome.window_handle()?.as_raw()) };
         options.no_activate = true;
         options.parent_window = Some(parent);
-        processor.create_hosted_pane(crate::LoopHandle::Winit(event_loop), options)
+        let id = processor.create_hosted_pane(crate::LoopHandle::Winit(event_loop), options)?;
+        let pane = processor.window_mut(id).ok_or("created terminal pane is missing")?;
+        pane.display.window.set_attention_owner(&self.chrome);
+        Ok(id)
     }
 
     fn move_pane(&self, processor: &mut Processor, pane: WindowId, rect: PhysicalRect) {
