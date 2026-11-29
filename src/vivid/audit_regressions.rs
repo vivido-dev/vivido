@@ -32,11 +32,8 @@ fn rep_scroll_places_authenticated_anchors_and_preserves_the_other_owner() {
     let anchor_id = 11;
     let first_marker = first.anchor_marker(first_context, anchor_id).unwrap();
     let second_marker = second.anchor_marker(second_context, anchor_id).unwrap();
-    let mut term = Term::new(
-        TermConfig::default(),
-        &TermSize::new(80, 24),
-        PresenterEvents(service.clone()),
-    );
+    let mut term =
+        Term::new(TermConfig::default(), &TermSize::new(80, 24), PresenterEvents(service.clone()));
     let mut pipeline = State::default();
     pipeline.advance_test_chunks(&mut term, first_marker.as_bytes().chunks(1));
     assert_eq!(first.query_anchor(first_context, anchor_id).unwrap().state, 1);
@@ -52,7 +49,11 @@ fn rep_scroll_places_authenticated_anchors_and_preserves_the_other_owner() {
     assert_eq!(second.query_anchor(second_context, anchor_id).unwrap().state, 1);
     let positions = service.scene.anchor_positions();
     let expected_identity = lock(&service.shared.registry).sessions[&second.info().session_id]
-        .identity.context(second_context).unwrap().anchor(anchor_id).unwrap();
+        .identity
+        .context(second_context)
+        .unwrap()
+        .anchor(anchor_id)
+        .unwrap();
     assert!(positions.contains(&(expected_identity, point.column.0, point.line.0, false)));
 
     // Both owners reused anchor 11. Closing the earlier owner cannot unpublish the later anchor.
@@ -139,12 +140,13 @@ fn egress_close_join_cancels_nonreading_peer() {
     waiter.join().unwrap();
     assert!(finished);
     healthy.query_session().unwrap();
-    let healthy_identity = SessionIdentity::new(service.shared.presenter, healthy.info().session_id)
-        .unwrap()
-        .context(healthy.info().root_context_id)
-        .unwrap()
-        .surface(healthy_surface.id())
-        .unwrap();
+    let healthy_identity =
+        SessionIdentity::new(service.shared.presenter, healthy.info().session_id)
+            .unwrap()
+            .context(healthy.info().root_context_id)
+            .unwrap()
+            .surface(healthy_surface.id())
+            .unwrap();
     assert_eq!(service.scene.surface_status(healthy_identity).unwrap().lifecycle, 1);
 }
 
@@ -328,8 +330,17 @@ fn welcome_write_failure_keeps_the_exact_activation_retry() {
         },
     };
     assert!(
-        establish_root_session(&service.shared, writer, egress.clone(), &preface, &hello, 1)
-            .is_err()
+        establish_root_session(
+            &service.shared,
+            writer,
+            egress.clone(),
+            &preface,
+            &hello,
+            1,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            None
+        )
+        .is_err()
     );
     egress.close();
     egress.join();

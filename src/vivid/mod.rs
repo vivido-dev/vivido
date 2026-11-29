@@ -2,7 +2,7 @@
 
 mod actor;
 mod audio;
-mod clock;
+pub(crate) mod clock;
 mod connections;
 mod decoder;
 pub(crate) mod file_drop;
@@ -15,6 +15,8 @@ mod resume_wait;
 pub mod scene;
 mod session_status;
 pub mod target;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod terminal_input;
 pub(crate) mod trace;
 mod transport;
 
@@ -29,8 +31,7 @@ use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -49,13 +50,11 @@ use vivid_protocol::identity::{
     TrackIdentity,
 };
 use vivid_protocol::input::{InputBinding, InputEvent};
-use vivid_protocol::media;
 use vivid_protocol::messages::{
     self, ChannelOpen, Envelope, ErrorDetail, ErrorReply, Hello, HelloAuthentication, LaneClass,
     StrictMap, Welcome, WelcomeAuthentication,
 };
 use vivid_protocol::observation::{self, ObservationKey, ObservationQueue};
-use vivid_protocol::registry;
 use vivid_protocol::resource::{Resource, ResourceContract, TokenBucket};
 use vivid_protocol::revision::{
     ChannelGeneration, SceneRevision, SurfaceGeneration, TargetGeneration,
@@ -66,6 +65,7 @@ use vivid_protocol::track::{
     self, ChannelOpenDecision, ChannelOpenState, KindConfiguration, TrackConfiguration, TrackMode,
 };
 use vivid_protocol::wire::{ConnectionKind, RECORD_OPTIONAL, Record};
+use vivid_protocol::{media, registry};
 
 use crate::client_fault::{self, ClientFault, ClientFaultClass};
 use crate::event::{EventProxy, EventType};
@@ -170,6 +170,8 @@ struct SessionRuntime {
     channel_key: Secret32,
     anchor_key: AnchorKey,
     accepted_profiles: Vec<String>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    terminal_peer: Option<crate::terminal::tty::InputPeer>,
     /// The control connection's egress, installed as soon as the session begins serving records.
     ///
     /// There is deliberately no writer here. The handshake is written by the connection's own
@@ -338,6 +340,8 @@ struct ServiceShared {
     trace: Mutex<trace::TraceJournal>,
     file_drops: Mutex<file_drop::FileDropManager>,
     desktop_input_focused: AtomicBool,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    terminal_input_focus_epoch: AtomicU64,
     /// Whether this window offers `file-drop-path-v1` and types committed remote paths.
     remote_drop_paste: AtomicBool,
 }
@@ -556,6 +560,8 @@ pub struct VividService {
     shared: Arc<ServiceShared>,
     shutdown: Arc<AtomicBool>,
     listener_thread: Option<JoinHandle<()>>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    terminal_input: Option<terminal_input::Endpoint>,
     _directory: Option<TempDir>,
 }
 
@@ -592,6 +598,32 @@ impl VividService {
         Ok(service)
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) const fn terminal_input_enabled(&self) -> bool {
+        self.terminal_input.is_some()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn prepare_terminal_input(&mut self) -> io::Result<&str> {
+        let directory = self
+            ._directory
+            .as_ref()
+            .ok_or_else(|| io::Error::other("no local terminal socket directory"))?;
+        let endpoint = self.terminal_input.insert(terminal_input::Endpoint::bind(directory)?);
+        Ok(&endpoint.address)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn attach_terminal_input(
+        &mut self,
+        worker: crate::terminal::event_loop::EventLoopSender,
+    ) -> io::Result<()> {
+        if let Some(endpoint) = &mut self.terminal_input {
+            endpoint.start(worker, self.shared.clone(), self.shutdown.clone())?;
+        }
+        Ok(())
+    }
+
     /// Honor a live config reload: whether a gesture's committed remote path is typed, from the
     /// next result on. The path profile itself stays offered — an automation caller that starts a
     /// drop is owed its path (spec file-drop §8) — so this governs typing only.
@@ -623,7 +655,7 @@ impl VividService {
         )
     }
 
-    fn start_with_wake(
+    pub(crate) fn start_with_wake(
         geometry: DisplayGeometry,
         wake: Arc<dyn Fn(PresenterWake) + Send + Sync>,
     ) -> io::Result<Self> {
@@ -670,13 +702,23 @@ impl VividService {
             trace: Mutex::new(trace::TraceJournal::default()),
             file_drops: Mutex::new(file_drop::FileDropManager::default()),
             desktop_input_focused: AtomicBool::new(false),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            terminal_input_focus_epoch: AtomicU64::new(0),
             remote_drop_paste: AtomicBool::new(true),
         });
         let shutdown = Arc::new(AtomicBool::new(false));
         let listener_thread = thread::Builder::new().name("vivid-1.5-listener".into()).spawn({
             let shared = shared.clone();
             let shutdown = shutdown.clone();
-            move || listener_loop(listener, shared, shutdown)
+            move || {
+                listener_loop(
+                    listener,
+                    shared,
+                    shutdown,
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    None,
+                )
+            }
         })?;
         Ok(Self {
             control_endpoint,
@@ -685,6 +727,8 @@ impl VividService {
             shared,
             shutdown,
             listener_thread: Some(listener_thread),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            terminal_input: None,
             _directory: directory,
         })
     }
@@ -738,6 +782,7 @@ impl VividService {
     pub fn update_overlay_viewport(&self, width: f64, height: f64, scale: f64) {
         let _ = lock(&self.shared.overlays).update_viewport(width, height, scale);
     }
+
     pub(crate) fn set_overlay_font(&self, font: crate::config::font::Font) {
         lock(&self.shared.overlays).set_font(font);
     }
@@ -767,10 +812,12 @@ impl VividService {
         }
         consumed
     }
+
     pub(crate) fn overlay_focus(&self, focused: bool) {
         lock(&self.shared.overlays).set_pane_focus(focused);
         self.shared.wake_overlay_actors();
     }
+
     pub(crate) fn overlay_capturing(&self) -> bool {
         lock(&self.shared.overlays).capturing()
     }
@@ -917,7 +964,7 @@ impl VividService {
             })
             .collect::<Vec<_>>();
         terminal.resize_with_tracking(size, &mut positions);
-        let updates = anchors.into_iter().zip(positions).map(|((identity, _, _, _), position)| {
+        let updates = anchors.into_iter().zip(positions).map(|((identity, ..), position)| {
             (
                 identity,
                 position.map(|position| {
@@ -1201,7 +1248,8 @@ impl VividService {
                     grant_reason::INJECTOR_FAILURE,
                 );
             }
-            // A transition belonging to a desktop must never fall through to another session or the PTY.
+            // A transition belonging to a desktop must never fall through to another session or the
+            // PTY.
             return true;
         }
         false
@@ -1220,6 +1268,8 @@ impl VividService {
 
     /// Revoke input on every session, for a focus or policy transition the window observed.
     pub fn revoke_all_input(&self, reason: u64) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        self.shared.terminal_input_focus_epoch.fetch_add(1, Ordering::AcqRel);
         let sessions = lock(&self.shared.registry).sessions.values().cloned().collect::<Vec<_>>();
         for session in sessions {
             revoke_input(&session, reason);
@@ -1458,6 +1508,7 @@ impl ServiceShared {
             }
         }
     }
+
     fn trace(
         &self,
         category: trace::TraceCategory,
@@ -1548,13 +1599,22 @@ impl Drop for VividService {
         self.disconnect_clients();
         self.shutdown.store(true, Ordering::Release);
         wake_listener(&self.control_endpoint);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(endpoint) = &mut self.terminal_input {
+            endpoint.stop();
+        }
         if let Some(thread) = self.listener_thread.take() {
             let _ = thread.join();
         }
     }
 }
 
-fn listener_loop(listener: LocalListener, shared: Arc<ServiceShared>, shutdown: Arc<AtomicBool>) {
+fn listener_loop(
+    listener: LocalListener,
+    shared: Arc<ServiceShared>,
+    shutdown: Arc<AtomicBool>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))] route: Option<Arc<terminal_input::Route>>,
+) {
     while !shutdown.load(Ordering::Acquire) {
         let stream = match accept_stream(&listener) {
             Ok(stream) => stream,
@@ -1587,12 +1647,22 @@ fn listener_loop(listener: LocalListener, shared: Arc<ServiceShared>, shutdown: 
         );
         let slot = ConnectionSlot { shared: shared.clone() };
         let connection = shared.clone();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let route = route.clone();
         let served = thread::Builder::new().name("vivid-1.5-connection".into()).spawn(move || {
             let _slot = slot;
             match client_fault::catch(
                 ClientFaultClass::Vivid,
                 "Vivid connection worker panicked",
-                || handle_connection(stream, &connection, &pending),
+                || {
+                    handle_connection(
+                        stream,
+                        &connection,
+                        &pending,
+                        #[cfg(any(target_os = "linux", target_os = "macos"))]
+                        route.as_deref(),
+                    )
+                },
             ) {
                 Ok(Ok(())) => {},
                 Ok(Err(error)) => {
@@ -1621,12 +1691,30 @@ fn handle_connection(
     stream: LocalStream,
     shared: &Arc<ServiceShared>,
     pending: &PendingConnection,
+    #[cfg(any(target_os = "linux", target_os = "macos"))] route: Option<&terminal_input::Route>,
 ) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let peer = route.map(|route| route.qualify(&stream)).transpose()?;
     let (mut reader, preface, preface_bytes) = Reader::new(stream)?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    reader.set_terminal_input_route(route.is_some());
     match preface.kind {
-        ConnectionKind::Control => handle_control(&mut reader, &preface_bytes, shared, pending),
+        ConnectionKind::Control => handle_control(
+            &mut reader,
+            &preface_bytes,
+            shared,
+            pending,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            peer,
+        ),
         ConnectionKind::Track => handle_track_channel(&mut reader, shared, pending),
-        ConnectionKind::Lane => handle_lane(&mut reader, shared, pending),
+        ConnectionKind::Lane => handle_lane(
+            &mut reader,
+            shared,
+            pending,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            route.zip(peer),
+        ),
         ConnectionKind::FileTransfer => file_drop::handle_connection(&mut reader, shared, pending),
         _ => Err(io::Error::new(io::ErrorKind::Unsupported, "unsupported Vivid connection kind")),
     }
@@ -1637,6 +1725,9 @@ fn handle_control(
     preface: &[u8; 16],
     shared: &Arc<ServiceShared>,
     pending: &PendingConnection,
+    #[cfg(any(target_os = "linux", target_os = "macos"))] terminal_peer: Option<
+        crate::terminal::tty::InputPeer,
+    >,
 ) -> io::Result<()> {
     let writer = Arc::new(reader.writer(ConnectionKind::Control)?);
     let first = reader.read_record(ConnectionKind::Control)?;
@@ -1654,6 +1745,8 @@ fn handle_control(
         preface,
         &hello,
         hello_request,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        terminal_peer,
     ) {
         Ok(session) => session,
         Err(error) => {
@@ -2255,6 +2348,9 @@ fn establish_root_session(
     preface: &[u8; 16],
     hello: &Hello,
     request_id: u64,
+    #[cfg(any(target_os = "linux", target_os = "macos"))] terminal_peer: Option<
+        crate::terminal::tty::InputPeer,
+    >,
 ) -> io::Result<Arc<SessionRuntime>> {
     // Root authentication proves possession of the window's secret; a lease activation proves
     // possession of a secret the controller minted and the presenter only ever saw hashed.
@@ -2349,6 +2445,17 @@ fn establish_root_session(
         ));
     }
     let supported = shared.offered_profiles();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let supported = {
+        let mut supported = supported;
+        if terminal_peer.is_some()
+            && matches!(principal, Principal::Root)
+            && target.profile_name() == registry::TERMINAL_SURFACE
+        {
+            supported.push(registry::TERMINAL_INPUT);
+        }
+        supported
+    };
     if hello.required_profiles.iter().any(|profile| !supported.contains(&profile.as_str())) {
         return Err(send_fatal(
             &writer,
@@ -2503,6 +2610,10 @@ fn establish_root_session(
 
     let observation_capacity = contract.get(Resource::ObservationQueueEntries);
     let initial_target = target.current_target();
+    if accepted.iter().any(|profile| profile == registry::TERMINAL_INPUT) {
+        contract
+            .set(Resource::InputEventsPerSecond, vivid_protocol::terminal_input::MAX_EVENT_RATE);
+    }
     let mut welcome = Welcome {
         session_id,
         session_tag,
@@ -2692,6 +2803,8 @@ fn establish_root_session(
         channel_key: Secret32::new(*keys.channel_key().expose()),
         anchor_key,
         accepted_profiles: welcome.accepted_profiles.clone(),
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        terminal_peer,
         egress: Mutex::new(Some(egress)),
         actor_ingress: Mutex::new(None),
         control_shutdown: Mutex::new(None),
@@ -4257,7 +4370,8 @@ fn io_error_kind_name(kind: ErrorKind) -> &'static str {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "these established rendering and protocol entry points carry independently required context"
+    reason = "these established rendering and protocol entry points carry independently required \
+              context"
 )]
 fn trace_track_channel_rejected(
     shared: &ServiceShared,
@@ -5799,6 +5913,10 @@ fn handle_lane(
     reader: &mut Reader,
     shared: &Arc<ServiceShared>,
     pending: &PendingConnection,
+    #[cfg(any(target_os = "linux", target_os = "macos"))] terminal_route: Option<(
+        &terminal_input::Route,
+        crate::terminal::tty::InputPeer,
+    )>,
 ) -> io::Result<()> {
     let writer = Arc::new(reader.writer(ConnectionKind::Lane)?);
     reader.set_maximum(LANE_MAX_RECORD_BODY)?;
@@ -5840,6 +5958,17 @@ fn handle_lane(
             "lane authentication failed",
         ));
     }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if session.supports(registry::TERMINAL_INPUT)
+        && terminal_route.map(|(_, peer)| peer) != session.terminal_peer
+    {
+        return Err(send_fatal(
+            &writer,
+            request_id,
+            messages::ERROR_AUTH_FAILED,
+            "terminal input lane has a different local owner",
+        ));
+    }
     let _connection = session.connections.register(reader.shutdown_handle()?)?;
     let transport_admission = session.connections.admit()?;
     // The lane tag is proved. An interactive lane is quiet by nature — it carries input the
@@ -5868,6 +5997,14 @@ fn handle_lane(
                 "this lane generation cannot be reopened",
             ));
         },
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if session.supports(registry::TERMINAL_INPUT)
+        && let Some(state) =
+            lock(&session.lane).as_mut().filter(|state| state.generation() == open.lane_generation)
+    {
+        state.note_input();
     }
 
     let mut cleanup = LaneCleanup {
@@ -5908,7 +6045,34 @@ fn handle_lane(
     }
 
     drop(transport_admission);
-    let outcome = serve_lane(reader, &writer, &session, shared);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let terminal_lane = terminal_route
+        .filter(|_| session.supports(registry::TERMINAL_INPUT))
+        .map(|(route, peer)| {
+            route
+                .transport(
+                    peer,
+                    shared,
+                    &session,
+                    open.lane_generation,
+                    egress,
+                    reader.shutdown_handle()?,
+                )
+                .map(|transport| (route, transport))
+        })
+        .transpose()?;
+    let outcome = serve_lane(
+        reader,
+        &writer,
+        &session,
+        shared,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        terminal_lane.as_ref(),
+    );
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some((route, lane)) = terminal_lane {
+        route.retire(lane);
+    }
     drop(cleanup);
     outcome
 }
@@ -6035,6 +6199,10 @@ fn serve_lane(
     writer: &Arc<Writer>,
     session: &Arc<SessionRuntime>,
     shared: &Arc<ServiceShared>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))] terminal_lane: Option<&(
+        &terminal_input::Route,
+        Arc<terminal_input::Transport>,
+    )>,
 ) -> io::Result<()> {
     loop {
         let record = match reader.read_record(ConnectionKind::Lane) {
@@ -6043,6 +6211,34 @@ fn serve_lane(
             Err(error) => return Err(error),
         };
         let _admission = session.connections.admit()?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if vivid_protocol::terminal_input::is_record(record.record_type) {
+            use vivid_protocol::terminal_input::{Record, Sender};
+            use vivid_protocol::wire::RecordHeader;
+            let Some((route, lane)) = terminal_lane else {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "terminal input was not negotiated on this lane",
+                ));
+            };
+            let header = RecordHeader {
+                body_length: u32::try_from(record.body.len()).map_err(io::Error::other)?,
+                record_type: record.record_type,
+                flags: record.flags,
+                object_id: record.object_id,
+                sequence: record.sequence,
+            };
+            let command = Record::decode(
+                &header,
+                &record.body,
+                ConnectionKind::Lane,
+                &session.accepted_profiles,
+                Sender::Producer,
+            )?;
+            route.record(lane.clone(), command)?;
+            continue;
+        }
+
         let overlay = session.supports(registry::OVERLAY_INPUT);
         let legal = if overlay {
             matches!(
@@ -6606,7 +6802,8 @@ fn apply_raster_delta(base: &Frame, delta: media::ParsedRasterDeltaFrame<'_>) ->
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "these established rendering and protocol entry points carry independently required context"
+    reason = "these established rendering and protocol entry points carry independently required \
+              context"
 )]
 fn copy_raster_rect(
     rgba: &mut [u8],
@@ -7129,7 +7326,8 @@ mod tests {
         let maximum = samples[FRAMES - 1];
         let metrics = renderer.overlay_metrics();
         eprintln!(
-            "overlay movement: frames={FRAMES} p50_us={} p95_us={} max_us={} renders={} skips={} allocations={}",
+            "overlay movement: frames={FRAMES} p50_us={} p95_us={} max_us={} renders={} skips={} \
+             allocations={}",
             p50.as_micros(),
             p95.as_micros(),
             maximum.as_micros(),
@@ -7187,7 +7385,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires built SDK bindings, their .venv (or VIVID_OVERLAY_TEST_PYTHON), Node, and LuaJIT"]
+    #[ignore = "requires built SDK bindings, their .venv (or VIVID_OVERLAY_TEST_PYTHON), Node, and \
+                LuaJIT"]
     fn native_overlay_language_bindings() {
         let _gpu = crate::display::renderer::gpu_test_lock();
         use crate::display::renderer::SceneRenderer;

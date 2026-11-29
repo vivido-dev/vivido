@@ -2,12 +2,10 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::fs;
 use std::path::PathBuf;
-use std::process::Command;
-use std::process::ExitStatus;
+use std::process::{Command, ExitStatus};
 use std::sync::Arc;
-use std::{env, io};
+use std::{env, fs, io};
 
 use base64::Engine;
 use log::warn;
@@ -16,6 +14,22 @@ use tempfile::TempDir;
 
 #[cfg(target_os = "macos")]
 mod gather;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod input_arbiter;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use input_arbiter::input_protection_available;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) const TERMINAL_INPUT_ENDPOINT_ENV: &str = "VIVIDO_TERMINAL_INPUT_ENDPOINT";
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn test_input_restriction() -> bool {
+    #[cfg(target_os = "linux")]
+    return input_arbiter::input_protection_available() && input_arbiter::restrict_child().is_ok();
+    #[cfg(target_os = "macos")]
+    input_arbiter::input_protection_available()
+}
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[doc(inline)]
+pub use input_arbiter::{InputDrainStatus, InputPeer};
 #[cfg(not(windows))]
 pub mod shell_integration;
 #[cfg(not(windows))]
@@ -48,6 +62,14 @@ pub struct Options {
     /// Start a supported shell with Vivido's integration loaded, so it reports its prompts,
     /// commands, and working directory.
     pub shell_integration: bool,
+
+    /// Prepare an opt-in host-owned PTY for host-owned input observation.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub observe_input: bool,
+
+    /// Place the protected controlling terminal in a separate session.
+    #[cfg(target_os = "macos")]
+    pub separate_input_controller: bool,
 
     /// Specifies whether the Windows shell arguments should be escaped.
     ///
@@ -155,6 +177,30 @@ pub enum ChildEvent {
 /// notified if the PTY child process does something we care about (other than writing to the TTY).
 /// In particular, this allows for race-free child exit notification on UNIX (cf. `SIGCHLD`).
 pub trait EventedPty: EventedReadWrite {
+    /// Verify that a local socket peer owns this terminal.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when this PTY or its claimant is ineligible.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn check_input_peer(&self, _peer: InputPeer) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "terminal input is unavailable"))
+    }
+
+    /// Observe an owned raw PTY after earlier host writes enter the kernel.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the peer or PTY is ineligible or the observation fails.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn observe_input_drain(
+        &self,
+        _peer: InputPeer,
+        _host_pending: bool,
+    ) -> io::Result<InputDrainStatus> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "PTY input observation is disabled"))
+    }
+
     /// Tries to retrieve an event.
     ///
     /// Returns `Some(event)` on success, or `None` if there are no events to retrieve.

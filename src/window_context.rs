@@ -564,6 +564,11 @@ impl WindowContext {
     ) -> Result<Self, Box<dyn Error>> {
         let mut pty_config = config.pty_config();
         options.terminal_options.override_pty_config(&mut pty_config);
+        #[cfg(target_os = "macos")]
+        {
+            pty_config.observe_input &=
+                options.vivid_target == VividTarget::Terminal && !display.window.is_embedded();
+        }
         let restart_pty_config = pty_config.clone();
         let vivid_target = options.vivid_target;
 
@@ -587,8 +592,16 @@ impl WindowContext {
             event_proxy.clone(),
         );
 
-        let vivid_service = {
-            let service = match options.vivid_target {
+        #[cfg_attr(
+            not(target_os = "macos"),
+            allow(unused_mut, reason = "only macOS attaches a typed input worker")
+        )]
+        let mut vivid_service = {
+            #[cfg_attr(
+                not(target_os = "macos"),
+                allow(unused_mut, reason = "only macOS binds a typed input endpoint")
+            )]
+            let mut service = match options.vivid_target {
                 VividTarget::Terminal => VividService::start(
                     display.size_info.into(),
                     event_proxy.clone(),
@@ -604,6 +617,8 @@ impl WindowContext {
                 service.root_secret(),
                 ipc_window_id,
             );
+            #[cfg(target_os = "macos")]
+            configure_terminal_input(&mut service, &mut pty_config);
             service.update_overlay_viewport(
                 f64::from(display.size_info.width()),
                 f64::from(display.size_info.height()),
@@ -712,6 +727,8 @@ impl WindowContext {
         // to be sent to the pty loop and ultimately written to the pty.
         let loop_tx = event_loop.channel();
         event_proxy.set_pty_writer(loop_tx.clone());
+        #[cfg(target_os = "macos")]
+        vivid_service.attach_terminal_input(loop_tx.clone())?;
 
         // Kick off the I/O thread.
         let io_thread = event_loop.spawn();
@@ -1403,7 +1420,6 @@ impl WindowContext {
 
     /// Write bytes and notify the main event loop after the PTY master accepted all of them.
     #[cfg(any(unix, windows))]
-    ///
     /// # Errors
     ///
     /// Returns an IPC error if the PTY worker has exited or its command channel has closed.
@@ -1420,7 +1436,6 @@ impl WindowContext {
 
     /// Write automation bytes without creating a correlated completion response.
     #[cfg(any(unix, windows))]
-    ///
     /// # Errors
     ///
     /// Returns `EventLoopSendError` after the PTY worker command channel closes.
@@ -1433,7 +1448,6 @@ impl WindowContext {
 
     /// Apply the current terminal dimensions to the PTY and report completion.
     #[cfg(any(unix, windows))]
-    ///
     /// # Errors
     ///
     /// Returns an IPC error if the PTY worker has exited or the resize cannot be queued.
@@ -1616,7 +1630,6 @@ impl WindowContext {
 
     /// Queue a deterministic reset of parser and client-controlled terminal state.
     #[cfg(any(unix, windows))]
-    ///
     /// # Errors
     ///
     /// Returns an IPC error if the pane is quarantined or its PTY worker cannot accept a reset.
@@ -1642,13 +1655,16 @@ impl WindowContext {
 
     /// Replace this pane's PTY and Vivid service without changing its window or stable IPC ID.
     #[cfg(any(unix, windows))]
-    ///
     /// # Errors
     ///
     /// Returns an IPC error if replacement protocol, PTY, or polling resources cannot be created.
     pub fn restart_terminal_client(&mut self) -> Result<(), IpcError> {
         let mut pty_config = self.restart_pty_config.clone();
-        let new_service = match self.vivid_target {
+        #[cfg_attr(
+            not(target_os = "macos"),
+            allow(unused_mut, reason = "only macOS binds a typed input endpoint")
+        )]
+        let mut new_service = match self.vivid_target {
             VividTarget::Terminal => VividService::start(
                 self.display.size_info.into(),
                 self.event_proxy.clone(),
@@ -1668,6 +1684,8 @@ impl WindowContext {
             new_service.root_secret(),
             self.ipc_window_id,
         );
+        #[cfg(target_os = "macos")]
+        configure_terminal_input(&mut new_service, &mut pty_config);
         let pty = tty::new(&pty_config, self.display.size_info.into(), self.ipc_window_id)
             .map_err(|error| {
                 IpcError::new("invalid_state", format!("failed to restart PTY: {error}"))
@@ -1695,6 +1713,11 @@ impl WindowContext {
         )
         .map_err(|error| {
             IpcError::new("invalid_state", format!("failed to restart PTY worker: {error}"))
+        })?;
+
+        #[cfg(target_os = "macos")]
+        new_service.attach_terminal_input(event_loop.channel()).map_err(|error| {
+            IpcError::new("invalid_state", format!("failed to attach input endpoint: {error}"))
         })?;
 
         let _ = self.notifier.0.send(Msg::Shutdown);
@@ -1821,7 +1844,6 @@ impl WindowContext {
 
     /// Process a neutral key through Vivido's normal UI input processor.
     #[cfg(any(unix, windows))]
-    ///
     /// # Errors
     ///
     /// Returns an IPC error for invalid key parameters or a closed PTY worker.
@@ -1875,7 +1897,6 @@ impl WindowContext {
 
     /// Process mouse actions through Vivido's normal UI mouse processor.
     #[cfg(any(unix, windows))]
-    ///
     /// # Errors
     ///
     /// Returns an IPC error for invalid mouse coordinates, buttons, or delivery state.
@@ -1981,7 +2002,6 @@ impl WindowContext {
 
     /// Process one bounded physical-pixel gesture through Vivido's UI mouse processor.
     #[cfg(any(unix, windows))]
-    ///
     /// # Errors
     ///
     /// Returns an IPC error for invalid path geometry, duration, or delivery state.
@@ -2063,7 +2083,6 @@ impl WindowContext {
 
     /// Encode one application mouse action without entering Vivido's UI input path.
     #[cfg(any(unix, windows))]
-    ///
     /// # Errors
     ///
     /// Returns an IPC error for invalid coordinates, unsupported actions, or mouse-reporting mode.
@@ -2207,7 +2226,6 @@ impl WindowContext {
 
     /// Encode one complete physical-pixel application gesture into one PTY write.
     #[cfg(any(unix, windows))]
-    ///
     /// # Panics
     ///
     /// Panics if internal validation accepts a path with fewer than two positions.
@@ -2368,7 +2386,6 @@ impl WindowContext {
 
     /// Send an explicit signal to the foreground process group, falling back to the child group.
     #[cfg(unix)]
-    ///
     /// # Errors
     ///
     /// Returns an IPC error if the foreground process group cannot be found or signaled.
@@ -2384,10 +2401,12 @@ impl WindowContext {
             IpcSignalName::Kill => libc::SIGKILL,
             IpcSignalName::Stop => libc::SIGSTOP,
         };
-        // SAFETY: tcgetpgrp takes a scalar PTY descriptor and reports closed or invalid descriptors as errors.
+        // SAFETY: tcgetpgrp takes a scalar PTY descriptor and reports closed or invalid descriptors
+        // as errors.
         let foreground = unsafe { libc::tcgetpgrp(self.master_fd) };
         let process_group = if foreground > 0 { foreground } else { self.shell_pid as i32 };
-        // SAFETY: the target process group and signal were validated above; kill takes only scalar arguments.
+        // SAFETY: the target process group and signal were validated above; kill takes only scalar
+        // arguments.
         if unsafe { libc::killpg(process_group, signal) } == -1 {
             return Err(IpcError::new(
                 "unsupported",
@@ -2413,7 +2432,8 @@ impl WindowContext {
                 "this signal cannot be delivered through a Windows pseudoconsole",
             ));
         }
-        // SAFETY: Only scalar access flags and a PID are supplied; the returned handle is checked before use.
+        // SAFETY: Only scalar access flags and a PID are supplied; the returned handle is checked
+        // before use.
         let process = unsafe { OpenProcess(PROCESS_TERMINATE, 0, self.shell_pid) };
         if process.is_null() {
             return Err(IpcError::new(
@@ -2421,9 +2441,11 @@ impl WindowContext {
                 format!("failed to open child process: {}", std::io::Error::last_os_error()),
             ));
         }
-        // SAFETY: The process handle was successfully opened with termination rights and remains live until the call returns.
+        // SAFETY: The process handle was successfully opened with termination rights and remains
+        // live until the call returns.
         let result = unsafe { TerminateProcess(process, 1) };
-        // SAFETY: This scope owns the checked native handle and releases it exactly once after its final use.
+        // SAFETY: This scope owns the checked native handle and releases it exactly once after its
+        // final use.
         unsafe { CloseHandle(process) };
         if result == 0 {
             return Err(IpcError::new(
@@ -2437,7 +2459,6 @@ impl WindowContext {
 
     /// Request an exact client-area size.
     #[cfg(any(unix, windows))]
-    ///
     /// # Errors
     ///
     /// Returns an IPC error for invalid geometry, unsupported sizes, or an unavailable target.
@@ -2660,7 +2681,6 @@ impl WindowContext {
     /// per-request handshake would serialize the drag against the compositor. Callers that need
     /// confirmation subscribe to `moved` and `resized`.
     #[cfg(any(unix, windows))]
-    ///
     /// # Errors
     ///
     /// Returns an IPC error for invalid geometry or an unavailable native window.
@@ -2961,7 +2981,8 @@ impl WindowContext {
         let selection =
             terminal.selection.as_ref().and_then(|selection| selection.to_range(&terminal));
         #[cfg(unix)]
-        // SAFETY: tcgetpgrp takes a scalar PTY descriptor and reports closed or invalid descriptors as errors.
+        // SAFETY: tcgetpgrp takes a scalar PTY descriptor and reports closed or invalid descriptors
+        // as errors.
         let foreground_pgid = unsafe { libc::tcgetpgrp(self.master_fd) };
         #[cfg(unix)]
         let foreground_pgid = (foreground_pgid > 0).then_some(foreground_pgid);
@@ -2981,7 +3002,8 @@ impl WindowContext {
         #[cfg(unix)]
         let mut attributes = std::mem::MaybeUninit::<libc::termios>::uninit();
         #[cfg(unix)]
-        // SAFETY: attributes is an aligned writable termios; assume_init executes only after tcgetattr succeeds.
+        // SAFETY: attributes is an aligned writable termios; assume_init executes only after
+        // tcgetattr succeeds.
         let echo = unsafe {
             (libc::tcgetattr(self.master_fd, attributes.as_mut_ptr()) == 0)
                 .then(|| attributes.assume_init().c_lflag & libc::ECHO != 0)
@@ -3347,7 +3369,8 @@ impl WindowContext {
     #[cfg(any(unix, windows))]
     #[expect(
         clippy::too_many_arguments,
-        reason = "these established rendering and protocol entry points carry independently required context"
+        reason = "these established rendering and protocol entry points carry independently \
+                  required context"
     )]
     /// Evaluate a wait against the addressed Vivid track and generation.
     pub fn automation_vivid_wait(
@@ -3379,7 +3402,6 @@ impl WindowContext {
 
     /// Structured physical-cell grid snapshot or current-state delta.
     #[cfg(any(unix, windows))]
-    ///
     /// # Errors
     ///
     /// Returns an IPC error for invalid or oversized grid ranges.
@@ -3584,7 +3606,6 @@ impl WindowContext {
 
     /// Start reading back the last successfully presented frame.
     #[cfg(any(unix, windows))]
-    ///
     /// # Errors
     ///
     /// Returns an IPC error for unsupported formats, an unavailable frame, or a pending capture.
@@ -3631,7 +3652,6 @@ impl WindowContext {
 
     /// Poll screenshot readback and move PNG encoding off the event-loop thread.
     #[cfg(any(unix, windows))]
-    ///
     /// # Panics
     ///
     /// Panics if internal screenshot-state invariants are violated.
@@ -3784,6 +3804,23 @@ impl WindowContext {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn configure_terminal_input(service: &mut VividService, config: &mut tty::Options) {
+    if !config.observe_input || !tty::input_protection_available() {
+        config.observe_input = false;
+        return;
+    }
+    match service.prepare_terminal_input() {
+        Ok(address) => {
+            config.env.insert(tty::TERMINAL_INPUT_ENDPOINT_ENV.into(), address.into());
+        },
+        Err(error) => {
+            config.observe_input = false;
+            log::warn!("Could not prepare the optional terminal input endpoint: {error}");
+        },
+    }
+}
+
 fn configure_vivid_pty_environment(
     environment: &mut std::collections::HashMap<String, String>,
     control_endpoint: &str,
@@ -3909,12 +3946,14 @@ fn process_memory_mb() -> Option<f64> {
         // SAFETY: `usage` is a plain zeroed struct that `getrusage` fills before the
         // return value is checked; no other thread observes the intermediate state.
         let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
-        // SAFETY: usage is a correctly aligned writable rusage buffer whose size the native ABI defines.
+        // SAFETY: usage is a correctly aligned writable rusage buffer whose size the native ABI
+        // defines.
         let ok = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) == 0 };
         if !ok {
             return None;
         }
-        // SAFETY: the preceding getrusage call succeeded and initialized this complete rusage value.
+        // SAFETY: the preceding getrusage call succeeded and initialized this complete rusage
+        // value.
         let usage = unsafe { usage.assume_init() };
         if usage.ru_maxrss <= 0 {
             return None;
@@ -4169,7 +4208,8 @@ fn foreground_executable_basename(pid: libc::pid_t) -> Option<String> {
     use std::ffi::CStr;
 
     let mut buffer = [0_u8; 4096];
-    // SAFETY: buffer is writable for the exact supplied length; its returned path is checked for a terminator below.
+    // SAFETY: buffer is writable for the exact supplied length; its returned path is checked for a
+    // terminator below.
     let length = unsafe {
         libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len().try_into().ok()?)
     };
@@ -4849,7 +4889,8 @@ mod vivid_environment_tests {
                  VIVID_ENDPOINT_CONTROL/l:VIVIDO_WINDOW_ID/w:TERM/w:COLORTERM/w"
             ),
             "GOPATH/p:CARGO_HOME/p:VIVID_ENDPOINT_CONTROL/u:VIVID_ROOT_SECRET/u:\
-             VIVID_ANCHOR_TRANSPORT/u:VIVIDO_WINDOW_ID/u:VIVIDO_INPUT_TRANSPORT/u:TERM/u:COLORTERM/u"
+             VIVID_ANCHOR_TRANSPORT/u:VIVIDO_WINDOW_ID/u:VIVIDO_INPUT_TRANSPORT/u:TERM/u:\
+             COLORTERM/u"
         );
     }
 }

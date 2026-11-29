@@ -99,10 +99,10 @@ pub use config::monitor::ConfigMonitor;
 /// Surface an in-process host needs to run and extend Vivido's automation endpoint.
 ///
 /// Embedding [`Processor`] gives a host windows and terminals but no automation service: the
-/// listener is started by the caller. Spawning [`host::IoListener`] offers the documented IPC endpoint on
-/// behalf of the embedding process, and [`Processor::claim_ipc_methods`] lets the host answer
-/// methods Vivido cannot — or place a window itself rather than letting `create_window` build a
-/// top-level one.
+/// listener is started by the caller. Spawning [`host::IoListener`] offers the documented IPC
+/// endpoint on behalf of the embedding process, and [`Processor::claim_ipc_methods`] lets the host
+/// answer methods Vivido cannot — or place a window itself rather than letting `create_window`
+/// build a top-level one.
 #[cfg(any(unix, windows))]
 pub mod host {
     pub use crate::polling::ipc::{
@@ -117,6 +117,10 @@ pub mod host {
 /// Internal exports used by the package's executable targets.
 #[doc(hidden)]
 pub mod binary {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub use crate::terminal::ssh_input_helper::run as ssh_terminal_input_helper;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub use crate::terminal::ssh_input_helper::supported as ssh_terminal_input_supported;
     pub mod headless {
         pub use crate::headless::run;
         #[cfg(any(target_os = "macos", windows))]

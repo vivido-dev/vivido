@@ -73,6 +73,10 @@ pub enum Event {
     #[cfg(any(unix, windows))]
     PtyWriteComplete(u64),
 
+    /// An existing terminal input grant refused a secondary PTY writer.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    PtyWriteRefused(u64),
+
     /// A tagged IPC resize was applied to the PTY master.
     #[cfg(any(unix, windows))]
     PtyResizeComplete(u64),
@@ -153,6 +157,8 @@ impl Debug for Event {
             Event::PtyOutput { start, end } => write!(f, "PtyOutput({start}..{end})"),
             #[cfg(any(unix, windows))]
             Event::PtyWriteComplete(token) => write!(f, "PtyWriteComplete({token})"),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Event::PtyWriteRefused(token) => write!(f, "PtyWriteRefused({token})"),
             #[cfg(any(unix, windows))]
             Event::PtyResizeComplete(token) => write!(f, "PtyResizeComplete({token})"),
             #[cfg(any(unix, windows))]
@@ -185,6 +191,19 @@ impl Debug for Event {
 
 /// Byte sequences are sent to a `Notify` in response to some events.
 pub trait Notify {
+    /// Route a native gesture through the macOS PTY input arbiter.
+    ///
+    /// # Errors
+    ///
+    /// Returns a delivery error if the destination cannot accept the gesture.
+    #[cfg(target_os = "macos")]
+    fn notify_terminal_gesture(
+        &self,
+        gesture: super::event_loop::TerminalGesture,
+    ) -> Result<(), EventLoopSendError> {
+        self.notify(gesture.into_legacy())
+    }
+
     /// Notify that an escape sequence should be written to the PTY.
     ///
     /// Fails when the response cannot be delivered, e.g. because the PTY event loop has

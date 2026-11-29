@@ -195,6 +195,19 @@ pub trait ActionContext<T: EventListener> {
     fn toggle_microphone(&self) {}
     fn next_microphone(&self) {}
     fn write_to_pty<B: Into<Cow<'static, [u8]>>>(&self, _data: B) {}
+
+    /// Returns whether this route prepares native terminal input gestures.
+    #[cfg(target_os = "macos")]
+    fn terminal_input_enabled(&self) -> bool {
+        false
+    }
+
+    /// Routes an eligible native gesture together with its fallback bytes.
+    #[cfg(target_os = "macos")]
+    fn terminal_gesture(&self, gesture: crate::terminal::event_loop::TerminalGesture) {
+        self.write_to_pty(gesture.into_legacy());
+    }
+
     fn mark_dirty(&mut self) {}
     fn size_info(&self) -> SizeInfo;
     fn copy_selection(&mut self, _ty: ClipboardType) {}

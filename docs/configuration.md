@@ -375,6 +375,7 @@ blinking = "Off"
 | `notify_on_command_finish_after` | integer (s) | `5` | How long a command must run before its finish signals. |
 | `shell` | string or `{ program, args }` | *system* | Shell to launch instead of the login shell. |
 | `shell_integration` | bool | `true` | Start bash, zsh, fish, and PowerShell with Vivido's integration loaded, so they report prompts, commands, and the working directory. |
+| `typed_input` | bool | `false` | Enable authenticated Vivid typed input for an eligible direct macOS child at terminal launch. |
 
 ```toml
 [terminal]
@@ -407,6 +408,24 @@ focuses the terminal. See [command-finish notifications](features.md#command-fin
 `shell_integration` applies to a shell Vivido starts, whether the login shell, `shell`, or `-e`;
 it never edits your startup files, and a changed value takes effect for the next terminal. See
 [shell integration](features.md#shell-integration) for what each shell needs.
+
+With `typed_input = true`, a direct macOS child can use `VIVIDO_TERMINAL_INPUT_ENDPOINT`
+for both its Vivid control and interactive connections and explicitly offer `terminal-input-v1`.
+Vivido checks the authenticated client's process identity, terminal mode, and focus, then drains
+previous keyboard input before sending typed events. The optional launch policy prevents a process
+inside the pane from injecting bytes into the PTY driver. Ordinary Vivid clients continue to use
+`VIVID_ENDPOINT_CONTROL`. Plain OpenSSH session PTYs and Windows ConPTY use legacy PTY input.
+
+For a direct `vrowser` command, a separate Seatbelt-protected process controls the PTY while the
+browser uses its standard descriptors in its own session. This lets Chromium initialize its
+helper sandboxes. Vrowser still requires `--typed-input` to request the typed lane.
+
+To opt in over SSH, launch `vvssh --terminal-input` as the direct command in an opted-in macOS
+pane. A matching `vvssh` on Linux starts and owns the application's PTY. The remote application
+offers `terminal-input-v1` using `VIVIDO_TERMINAL_INPUT_ENDPOINT` for both connections and
+`VIVIDO_TERMINAL_INPUT_ROOT_SECRET` for their authentication. The ordinary Vivid control and media
+endpoints continue to name the macOS presenter. When the Linux helper is unavailable, vvssh opens
+the usual OpenSSH session PTY.
 
 ## `file_drop`
 
@@ -712,7 +731,10 @@ What you interact with instead is the environment Vivido sets for programs it la
 - `VIVID_ENDPOINT_BULK` — the bulk-track transport advertised by default by `vvssh` for remote
   sessions. `vvssh` exports a different private endpoint for `VIVID_ENDPOINT_REALTIME`, and gives
   each lane its own SSH TCP connection so bulk video cannot head-of-line block audio. Control
-  always stays on `VIVID_ENDPOINT_CONTROL`. `vvssh --shared-media-transport` is the legacy opt-out.
+  always stays on `VIVID_ENDPOINT_CONTROL`. `vvssh --shared-media-transport` puts all Vivid traffic
+  on one SSH connection. An active typed-input helper gets a dedicated terminal connection in
+  that mode, so Vivid media cannot queue in front of terminal output on the same connection.
+  Ordinary OpenSSH sessions in shared mode carry the terminal and Vivid traffic together.
 
 For remote display, use the bundled `vvssh` wrapper rather than plain `ssh`, which does not forward
 the media endpoint. See `docs/vivi-over-ssh.md`.

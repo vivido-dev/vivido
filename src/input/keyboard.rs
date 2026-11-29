@@ -19,6 +19,82 @@ use crate::event::TYPING_SEARCH_DELAY;
 use crate::input::{ActionContext, Execute, Processor};
 use crate::scheduler::{TimerId, Topic};
 
+#[cfg(target_os = "macos")]
+fn terminal_key(key: &KeyEvent, mods: ModifiersState) -> vivid_protocol::terminal_input::Key {
+    use objc2_app_kit::{NSEvent, NSEventModifierFlags};
+    use vivid_protocol::terminal_input::{Key as TypedKey, KeyLocation as Location, KeyPhase};
+    let usage = match key.physical_key {
+        PhysicalKey::Code(code) => crate::vivid::hid::usage(code).unwrap_or(0),
+        _ => 0,
+    };
+    let logical = match key.logical_key.as_ref() {
+        Key::Character(text) if text.chars().count() == 1 => text.to_owned(),
+        Key::Dead(_) => "Dead".into(),
+        Key::Named(name) => {
+            let name = format!("{name:?}");
+            if matches!(
+                name.as_str(),
+                "Escape"
+                    | "Enter"
+                    | "Tab"
+                    | "Backspace"
+                    | "Delete"
+                    | "Insert"
+                    | "Home"
+                    | "End"
+                    | "PageUp"
+                    | "PageDown"
+                    | "ArrowLeft"
+                    | "ArrowRight"
+                    | "ArrowUp"
+                    | "ArrowDown"
+                    | "Shift"
+                    | "Control"
+                    | "Alt"
+                    | "Meta"
+                    | "AltGraph"
+                    | "CapsLock"
+                    | "NumLock"
+                    | "ScrollLock"
+                    | "PrintScreen"
+                    | "Pause"
+                    | "ContextMenu"
+            ) || name
+                .strip_prefix('F')
+                .and_then(|name| name.parse::<u8>().ok())
+                .is_some_and(|index| (1..=35).contains(&index))
+            {
+                name
+            } else if matches!(key.logical_key, Key::Named(NamedKey::Super)) {
+                "Meta".into()
+            } else {
+                String::new()
+            }
+        },
+        _ => String::new(),
+    };
+    let location = match key.location {
+        KeyLocation::Standard => Location::Standard,
+        KeyLocation::Left => Location::Left,
+        KeyLocation::Right => Location::Right,
+        KeyLocation::Numpad => Location::Numpad,
+    };
+    let phase = if key.state == ElementState::Released {
+        KeyPhase::Release
+    } else if key.repeat {
+        KeyPhase::Repeat
+    } else {
+        KeyPhase::Press
+    };
+    let caps_lock = NSEvent::modifierFlags_class().contains(NSEventModifierFlags::CapsLock);
+    let modifiers = u8::from(mods.shift_key())
+        | (u8::from(mods.control_key()) << 1)
+        | (u8::from(mods.alt_key()) << 2)
+        | (u8::from(mods.super_key()) << 3)
+        | (u8::from(caps_lock) << 4);
+    TypedKey { usage, logical, location, modifiers, phase }
+}
+
 impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
     /// Process key input.
     pub fn key_input(&mut self, key: KeyEvent) {
@@ -31,6 +107,21 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
 
         // IME input will be applied on commit and shouldn't trigger key bindings.
         if self.ctx.display().ime.preedit().is_some() {
+            #[cfg(target_os = "macos")]
+            if key.state == ElementState::Released
+                && self.ctx.terminal_input_enabled()
+                && !self.ctx.search_active()
+                && !self.ctx.display().hint_state.active()
+                && self.ctx.display().command_palette().is_none()
+                && self.ctx.display().clipboard_prompt().is_none()
+            {
+                let key = terminal_key(&key, self.ctx.modifiers().state());
+                self.ctx.terminal_gesture(crate::terminal::event_loop::TerminalGesture::key(
+                    key,
+                    None,
+                    Vec::new(),
+                ));
+            }
             return;
         }
 
@@ -102,6 +193,17 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
         let build_key_sequence = Self::should_build_sequence(&key, text, mode, mods);
         let is_modifier_key = Self::is_modifier_key(&key);
 
+        #[cfg(target_os = "macos")]
+        let terminal_key = self.ctx.terminal_input_enabled().then(|| {
+            let native_mods = self.ctx.modifiers().state();
+            let commit = (!native_mods.control_key() && !native_mods.super_key())
+                .then_some(key.text.as_ref())
+                .flatten()
+                .filter(|text| !text.is_empty() && !text.chars().any(char::is_control))
+                .map(ToString::to_string);
+            (terminal_key(&key, native_mods), commit)
+        });
+
         let bytes = if build_key_sequence {
             build_sequence(key, mods, mode)
         } else {
@@ -114,6 +216,16 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
             bytes
         };
 
+        #[cfg(target_os = "macos")]
+        if let Some((key, commit)) = terminal_key {
+            if !is_modifier_key && !bytes.is_empty() {
+                self.ctx.on_terminal_input_start();
+            }
+            self.ctx.terminal_gesture(crate::terminal::event_loop::TerminalGesture::key(
+                key, commit, bytes,
+            ));
+            return;
+        }
         // Write only if we have something to write.
         if !bytes.is_empty() {
             // Don't clear selection/scroll down when writing escaped modifier keys.
@@ -374,29 +486,36 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
 
     /// Handle key release.
     fn key_release(&mut self, key: KeyEvent, mode: TermMode, mods: ModifiersState) {
-        if !mode.contains(TermMode::REPORT_EVENT_TYPES)
-            || self.ctx.search_active()
-            || self.ctx.display().hint_state.active()
-        {
+        if self.ctx.search_active() || self.ctx.display().hint_state.active() {
             return;
         }
 
-        // Mask `Alt` modifier from input when we won't send esc.
-        let text = key.text_with_all_modifiers().unwrap_or_default();
-        let mods = if self.alt_send_esc(&key, text) { mods } else { mods & !ModifiersState::ALT };
-
-        let bytes = match key.logical_key.as_ref() {
-            Key::Named(NamedKey::Enter)
-            | Key::Named(NamedKey::Tab)
-            | Key::Named(NamedKey::Backspace)
-                if !mode.contains(TermMode::REPORT_ALL_KEYS_AS_ESC) =>
-            {
-                return;
-            },
-            _ => build_sequence(key, mods, mode),
+        #[cfg(target_os = "macos")]
+        let typed = self.ctx.terminal_input_enabled().then(|| terminal_key(&key, mods));
+        let reports_event = mode.contains(TermMode::REPORT_EVENT_TYPES)
+            && (mode.contains(TermMode::REPORT_ALL_KEYS_AS_ESC)
+                || !matches!(
+                    key.logical_key.as_ref(),
+                    Key::Named(NamedKey::Enter | NamedKey::Tab | NamedKey::Backspace)
+                ));
+        let bytes = if reports_event {
+            let text = key.text_with_all_modifiers().unwrap_or_default();
+            let mods =
+                if self.alt_send_esc(&key, text) { mods } else { mods & !ModifiersState::ALT };
+            build_sequence(key, mods, mode)
+        } else {
+            Vec::new()
         };
-
-        self.ctx.write_to_pty(bytes);
+        #[cfg(target_os = "macos")]
+        if let Some(key) = typed {
+            self.ctx.terminal_gesture(crate::terminal::event_loop::TerminalGesture::key(
+                key, None, bytes,
+            ));
+            return;
+        }
+        if !bytes.is_empty() {
+            self.ctx.write_to_pty(bytes);
+        }
     }
 
     /// Reset search delay.

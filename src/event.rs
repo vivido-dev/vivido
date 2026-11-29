@@ -25,12 +25,10 @@ use std::fmt::Debug;
 use std::os::unix::io::RawFd;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
-use std::thread;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
-use std::{env, f32, mem};
+use std::{env, f32, mem, thread};
 
 use ahash::RandomState;
 use log::{debug, error, info, warn};
@@ -628,7 +626,8 @@ impl Processor {
     ///
     /// # Errors
     ///
-    /// Returns an error if the native window, renderer, PTY, or protocol service cannot be initialized.
+    /// Returns an error if the native window, renderer, PTY, or protocol service cannot be
+    /// initialized.
     pub fn create_window(
         &mut self,
         event_loop: LoopHandle<'_>,
@@ -708,7 +707,6 @@ impl Processor {
 
     /// Reset parser and client-controlled state for a stable IPC window ID.
     #[cfg(any(unix, windows))]
-    ///
     /// # Errors
     ///
     /// Returns an IPC error when the window is unknown, quarantined, or its PTY worker has exited.
@@ -728,7 +726,6 @@ impl Processor {
 
     /// Replace a pane's PTY and Vivid service while keeping its window and IPC identity.
     #[cfg(any(unix, windows))]
-    ///
     /// # Errors
     ///
     /// Returns an IPC error for an unknown window or a replacement PTY or service startup failure.
@@ -750,7 +747,6 @@ impl Processor {
     /// hangup cannot outlive its window; a kill that fails — the child is already gone — never
     /// blocks the close.
     #[cfg(any(unix, windows))]
-    ///
     /// # Errors
     ///
     /// Returns an IPC error when the window is unknown or graceful closure requires confirmation.
@@ -804,7 +800,8 @@ impl Processor {
     ///
     /// # Errors
     ///
-    /// Returns an error when headless graphics, pane, PTY, or protocol-service initialization fails.
+    /// Returns an error when headless graphics, pane, PTY, or protocol-service initialization
+    /// fails.
     pub fn start_headless(
         &mut self,
         headless: &HeadlessLoop,
@@ -3350,7 +3347,8 @@ impl Processor {
                     ),
                     WaitKind::CommandFinish { .. } => IpcError::new(
                         "timeout",
-                        "no command finished; type a command first in a shell emitting OSC 133 markers",
+                        "no command finished; type a command first in a shell emitting OSC 133 \
+                         markers",
                     ),
                     _ => IpcError::new("timeout", "IPC wait timed out"),
                 };
@@ -4088,7 +4086,6 @@ impl Processor {
     /// Hosts arrange panes by platform window, so returning the public ID here would hand every
     /// caller a value it has to convert — which is where casting it crept in.
     #[cfg(any(unix, windows))]
-    ///
     /// # Errors
     ///
     /// Returns an error if pane, renderer, PTY, or protocol-service initialization fails.
@@ -4105,10 +4102,10 @@ impl Processor {
 
     /// Create a window through the event loop and return the platform window it became.
     #[cfg(any(unix, windows))]
-    ///
     /// # Errors
     ///
-    /// Returns an error if the hosted target, pane, renderer, PTY, or protocol service cannot start.
+    /// Returns an error if the hosted target, pane, renderer, PTY, or protocol service cannot
+    /// start.
     pub fn create_hosted_pane(
         &mut self,
         handle: LoopHandle<'_>,
@@ -4273,7 +4270,6 @@ impl Processor {
     /// compositor, so this runs the same automation-geometry handshake the `set_geometry`
     /// IPC path uses and delivers the reflow event directly.
     #[cfg(any(unix, windows))]
-    ///
     /// # Errors
     ///
     /// Returns an IPC error for an unknown window, invalid dimensions, or unsupported render size.
@@ -5080,6 +5076,31 @@ impl Processor {
                 self.evaluate_waiters(*window_id);
                 self.schedule_automation_timer(*window_id);
             },
+            #[cfg(target_os = "macos")]
+            (EventType::Terminal(TerminalEvent::PtyWriteRefused(token)), Some(window_id)) => {
+                if let Some(window) = self.windows.get_mut(window_id) {
+                    window.automation.act.refuse_input(token);
+                    if let Some(index) = window
+                        .automation
+                        .pending_writes
+                        .iter()
+                        .position(|write| write.token == token)
+                    {
+                        let write = window.automation.pending_writes.swap_remove(index);
+                        write.connection.error(
+                            write.request_id,
+                            IpcError::new("input_claimed", "terminal input has an active claimant"),
+                        );
+                    }
+                    if let Some(index) = window.automation.waiters.iter().position(|waiter| {
+                        matches!(waiter.kind, WaitKind::Gesture { pty_token: Some(expected), .. } if expected == token)
+                    }) {
+                        let waiter = window.automation.waiters.swap_remove(index);
+                        waiter.connection.error(waiter.request_id, IpcError::new("input_claimed", "terminal input has an active claimant"));
+                    }
+                }
+                self.schedule_automation_timer(*window_id);
+            },
             #[cfg(any(unix, windows))]
             (EventType::Terminal(TerminalEvent::PtyResizeComplete(token)), Some(window_id)) => {
                 if let Some(window) = self.windows.get_mut(window_id)
@@ -5109,7 +5130,8 @@ impl Processor {
                     let owner =
                         crate::shell::close::owner_hwnd(window.display.window.dialog_owner());
                     let message = win32_string(
-                        "Recover this terminal pane?\n\nYes: Reset Terminal\nNo: Restart Terminal\nCancel: Keep the pane unchanged",
+                        "Recover this terminal pane?\n\nYes: Reset Terminal\nNo: Restart \
+                         Terminal\nCancel: Keep the pane unchanged",
                     );
                     let title = win32_string("Vivido Terminal Recovery");
                     // SAFETY: `owner` is null or this window's live HWND, and both UTF-16 buffers
@@ -5139,7 +5161,9 @@ impl Processor {
                 if let Some(window) = self.windows.get_mut(window_id) {
                     window.message_buffer.push(Message::new(
                         format!(
-                            "Terminal recovery: run `vivido msg reset-terminal --window-id {ipc_window_id}` or `vivido msg restart-terminal --window-id {ipc_window_id}`."
+                            "Terminal recovery: run `vivido msg reset-terminal --window-id \
+                             {ipc_window_id}` or `vivido msg restart-terminal --window-id \
+                             {ipc_window_id}`."
                         ),
                         MessageType::Warning,
                     ));
@@ -5183,7 +5207,8 @@ impl Processor {
                         );
                         window.message_buffer.push(Message::new(
                             format!(
-                                "Terminal client quarantined (fault {}). Use `vivido msg restart-terminal --window-id {ipc_window_id}` to recover.",
+                                "Terminal client quarantined (fault {}). Use `vivido msg \
+                                 restart-terminal --window-id {ipc_window_id}` to recover.",
                                 fault.id
                             ),
                             MessageType::Error,
@@ -5590,7 +5615,8 @@ impl<'a> LoopHandle<'a> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the native window, renderer, PTY, or protocol service cannot be initialized.
+    /// Returns an error if the native window, renderer, PTY, or protocol service cannot be
+    /// initialized.
     pub fn create_window(
         &self,
         config: &UiConfig,
@@ -5867,21 +5893,27 @@ impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionCon
     fn toggle_microphone(&self) {
         self.vivid_service.toggle_microphone();
     }
+
     fn next_microphone(&self) {
         self.vivid_service.next_microphone();
     }
+
     fn send_desktop_input(&self, event: vivid_protocol::input::InputEvent) -> bool {
         self.vivid_service.send_input(event)
     }
+
     fn overlay_cursor(&self) -> Option<winit::window::CursorIcon> {
         self.vivid_service.overlay_cursor()
     }
+
     fn overlay_capturing(&self) -> bool {
         self.vivid_service.overlay_capturing()
     }
+
     fn overlay_keyboard(&self, event: vivid_protocol::overlay::Event, escape: bool) -> bool {
         self.vivid_service.overlay_keyboard(event, escape)
     }
+
     fn overlay_pointer(
         &self,
         x: f64,
@@ -5892,6 +5924,7 @@ impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionCon
     ) -> bool {
         self.vivid_service.overlay_pointer(x, y, button, modifiers, pressure)
     }
+
     fn overlay_wheel(
         &self,
         x: f64,
@@ -5972,6 +6005,18 @@ impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionCon
     fn write_to_pty<B: Into<Cow<'static, [u8]>>>(&self, val: B) {
         if let Err(error) = self.notifier.notify(val) {
             debug!("Failed to queue PTY write: {error}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn terminal_input_enabled(&self) -> bool {
+        self.vivid_service.terminal_input_enabled()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn terminal_gesture(&self, gesture: crate::terminal::event_loop::TerminalGesture) {
+        if let Err(error) = self.notifier.notify_terminal_gesture(gesture) {
+            debug!("Failed to queue terminal input: {error}");
         }
     }
 
@@ -6554,6 +6599,17 @@ impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionCon
                 // Single-character IME commits are literal input.
                 text.as_bytes().to_vec()
             };
+            #[cfg(target_os = "macos")]
+            if self.terminal_input_enabled() {
+                use crate::terminal::event_loop::TerminalGesture;
+                let gesture = if bracketed {
+                    TerminalGesture::paste(text.to_owned(), payload)
+                } else {
+                    TerminalGesture::text(text.to_owned(), payload)
+                };
+                self.terminal_gesture(gesture);
+                return;
+            }
             self.write_to_pty(payload);
         }
     }
@@ -7094,6 +7150,9 @@ impl input::Processor<EventProxy, ActionContext<'_, Notifier, EventProxy>> {
                         self.ctx.write_to_pty(text.into_bytes());
                     },
                     TerminalEvent::PtyWrite(text) => self.ctx.write_to_pty(text.into_bytes()),
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    TerminalEvent::PtyWriteRefused(_) => {},
+
                     TerminalEvent::MouseCursorDirty => self.reset_mouse_cursor(),
                     TerminalEvent::CursorBlinkingChange => self.ctx.update_cursor_blinking(),
                     TerminalEvent::Exit | TerminalEvent::ChildExit(_) | TerminalEvent::Wakeup => (),
@@ -7303,8 +7362,34 @@ impl input::Processor<EventProxy, ActionContext<'_, Notifier, EventProxy>> {
                                 return;
                             }
                             *self.ctx.dirty = true;
-                            // Don't use bracketed paste for single char input.
-                            self.ctx.paste(&text, text.chars().count() > 1);
+                            let bracketed = text.chars().count() > 1;
+                            #[cfg(target_os = "macos")]
+                            if self.ctx.terminal_input_enabled()
+                                && !self.ctx.search_active()
+                                && self.ctx.display.command_palette().is_none()
+                                && self.ctx.display.clipboard_prompt().is_none()
+                            {
+                                self.ctx.on_terminal_input_start();
+                                let legacy = if bracketed {
+                                    input::encode_paste(
+                                        &text,
+                                        self.ctx
+                                            .terminal
+                                            .mode()
+                                            .contains(TermMode::BRACKETED_PASTE),
+                                    )
+                                } else {
+                                    text.as_bytes().to_vec()
+                                };
+                                self.ctx.terminal_gesture(
+                                    crate::terminal::event_loop::TerminalGesture::text(
+                                        text, legacy,
+                                    ),
+                                );
+                                self.ctx.update_cursor_blinking();
+                                return;
+                            }
+                            self.ctx.paste(&text, bracketed);
                             self.ctx.update_cursor_blinking();
                         },
                         Ime::Preedit(text, cursor_offset) => {
@@ -7426,9 +7511,18 @@ impl EventListener for EventProxy {
     fn send_event(&self, event: TerminalEvent) {
         if let TerminalEvent::PtyWrite(text) = event {
             if let Some(writer) = self.pty_writer.lock().as_ref() {
+                if text.is_empty() {
+                    return;
+                }
                 // These replies already contain the parser's answer. A GPU presentation or a
                 // busy UI queue must not delay the child waiting for its status/cursor report.
-                if writer.notify(text.into_bytes()).is_err() {
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                let result = writer.0.send(crate::terminal::event_loop::Msg::TerminalReply(
+                    text.into_bytes().into(),
+                ));
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                let result = writer.notify(text.into_bytes());
+                if result.is_err() {
                     debug!("Failed to queue terminal reply: PTY worker unavailable");
                 }
             } else {
@@ -7535,7 +7629,8 @@ impl PendingTerminalEvents {
             pending.events.push_back(TerminalEvent::VividClear);
             if !pending.overflowed {
                 warn!(
-                    "dropping saturated Windows terminal-position detail and clearing Vivid anchors"
+                    "dropping saturated Windows terminal-position detail and clearing Vivid \
+                     anchors"
                 );
                 pending.overflowed = true;
             }

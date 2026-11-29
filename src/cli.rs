@@ -328,6 +328,10 @@ impl From<TerminalOptions> for PtyOptions {
             drain_on_exit: options.hold,
             env: HashMap::new(),
             shell_integration: true,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            observe_input: false,
+            #[cfg(target_os = "macos")]
+            separate_input_controller: false,
             #[cfg(target_os = "windows")]
             escape_args: false,
         }
@@ -390,8 +394,8 @@ pub enum Subcommands {
 /// Parameters to the `test` composite command: a plan plus a session to run it in.
 ///
 /// The runner spawns a fresh headless session, executes the plan with `run-plan` semantics
-/// (NDJSON events on stdout, optional JUnit/SARIF), captures bounded sequence and geometry metadata on
-/// failure, and shuts the session down — unless `--keep-failed` preserves a failed session for
+/// (NDJSON events on stdout, optional JUnit/SARIF), captures bounded sequence and geometry metadata
+/// on failure, and shuts the session down — unless `--keep-failed` preserves a failed session for
 /// post-mortem inspection.
 #[cfg(any(unix, windows))]
 #[derive(Args, Debug, Clone, PartialEq, Eq)]
@@ -544,7 +548,8 @@ pub struct MessageOptions {
     #[clap(short, long, value_hint = ValueHint::FilePath)]
     pub socket: Option<PathBuf>,
 
-    /// Name of the session to talk to [default: $VIVIDO_SESSION or $VIVIDA_TARGET, else the only session].
+    /// Name of the session to talk to [default: $VIVIDO_SESSION or $VIVIDA_TARGET, else the only
+    /// session].
     #[clap(short = 't', long, value_name = "NAME", conflicts_with = "socket")]
     pub target: Option<String>,
 
@@ -595,7 +600,8 @@ pub enum SocketMessage {
 
     /// Replace one terminal application's bounded semantic cell regions.
     PublishRegions {
-        /// JSON publication containing the observed incarnation and screen sequence (stdin by default).
+        /// JSON publication containing the observed incarnation and screen sequence (stdin by
+        /// default).
         #[clap(long, value_name = "PATH")]
         file: Option<PathBuf>,
     },
@@ -971,7 +977,8 @@ impl ParentWindowHandle {
 #[cfg(any(target_os = "macos", windows))]
 unsafe impl Send for ParentWindowHandle {}
 #[cfg(any(target_os = "macos", windows))]
-// SAFETY: the constructor requires the parent to outlive children; shared handles are only consumed on the event-loop thread.
+// SAFETY: the constructor requires the parent to outlive children; shared handles are only consumed
+// on the event-loop thread.
 unsafe impl Sync for ParentWindowHandle {}
 
 /// Subset of options that we pass to 'create-window' IPC subcommand.
@@ -990,8 +997,8 @@ pub struct WindowOptions {
     ///
     /// When omitted, Vivido assigns the next ID from a small monotonic per-process counter, which
     /// is what lets a window ID also be an agent-mesh address segment. An ID named here is honored
-    /// and the counter steps past it; one outside a one-based `u32` works for automation but leaves
-    /// the window with no mesh address.
+    /// and the counter steps past it; one outside a one-based `u32` works for automation but
+    /// leaves the window with no mesh address.
     #[cfg(any(unix, windows))]
     #[clap(short = 'w', long = "window-id", value_name = "WINDOW_ID")]
     pub ipc_window_id: Option<u64>,

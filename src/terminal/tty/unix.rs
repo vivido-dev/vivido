@@ -25,6 +25,8 @@ use rustix_openpty::rustix::termios::{self, InputModes, OptionalActions};
 use signal_hook::low_level::{pipe as signal_pipe, unregister as unregister_signal};
 use signal_hook::{SigId, consts as sigconsts};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use super::{InputDrainStatus, InputPeer, input_arbiter::InputArbiter};
 use crate::terminal::event::{OnResize, WindowSize};
 use crate::terminal::tty::{
     ChildEvent, EventedPty, EventedReadWrite, IntegratedShell, Options, shell_integration,
@@ -44,8 +46,9 @@ macro_rules! die {
 }
 
 /// Really only needed on BSD, but should be fine elsewhere.
-fn set_controlling_terminal(fd: c_int) -> Result<()> {
-    // SAFETY: fd is the newly opened PTY slave; TIOCSCTTY receives the platform-specific scalar argument.
+pub(super) fn set_controlling_terminal(fd: c_int) -> Result<()> {
+    // SAFETY: fd is the newly opened PTY slave; TIOCSCTTY receives the platform-specific scalar
+    // argument.
     let res = unsafe {
         // TIOSCTTY changes based on platform and the `ioctl` call is different
         // based on architecture (32/64). So a generic cast is used to make sure
@@ -83,7 +86,8 @@ fn get_pw_entry(buf: &mut [i8; 1024]) -> Result<Passwd<'_>> {
     // Try and read the pw file.
     // SAFETY: getuid has no arguments and returns a scalar identity.
     let uid = unsafe { libc::getuid() };
-    // SAFETY: entry, result pointer, and scratch buffer are writable locals with their exact declared sizes.
+    // SAFETY: entry, result pointer, and scratch buffer are writable locals with their exact
+    // declared sizes.
     let status = unsafe {
         libc::getpwuid_r(uid, entry.as_mut_ptr(), buf.as_mut_ptr() as *mut _, buf.len(), &mut res)
     };
@@ -107,7 +111,8 @@ fn get_pw_entry(buf: &mut [i8; 1024]) -> Result<Passwd<'_>> {
     // SAFETY: on success every string field points to a NUL-terminated string inside `buf`,
     // which outlives the returned `Passwd`.
     let field = |pointer| {
-        // SAFETY: successful getpwuid_r returned a checked non-null field in the scratch buffer, which outlives this copy.
+        // SAFETY: successful getpwuid_r returned a checked non-null field in the scratch buffer,
+        // which outlives this copy.
         unsafe { CStr::from_ptr(pointer) }
             .to_str()
             .map_err(|_| Error::new(ErrorKind::InvalidData, "passwd entry is not UTF-8"))
@@ -129,10 +134,31 @@ pub struct Pty {
     gather: Option<super::gather::Gather>,
     #[cfg(target_os = "macos")]
     draining: bool,
-    signals: UnixStream,
-    sig_id: SigId,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    input_arbiter: Option<InputArbiter>,
+    signals: ChildSignals,
     shell_integration: Option<IntegratedShell>,
     _environment: super::TerminfoGuard,
+}
+
+struct ChildSignals {
+    receiver: UnixStream,
+    registration: SigId,
+}
+
+impl ChildSignals {
+    fn new() -> Result<Self> {
+        let (sender, receiver) = UnixStream::pair()?;
+        receiver.set_nonblocking(true)?;
+        let registration = signal_pipe::register(sigconsts::SIGCHLD, sender)?;
+        Ok(Self { receiver, registration })
+    }
+}
+
+impl Drop for ChildSignals {
+    fn drop(&mut self) {
+        unregister_signal(self.registration);
+    }
 }
 
 impl Pty {
@@ -241,7 +267,27 @@ fn login_interpreter(shell: &str) -> &str {
 pub fn new(config: &Options, window_size: WindowSize, window_id: u64) -> Result<Pty> {
     let pty = openpty(None, Some(&window_size.to_winsize()))?;
     let (master, slave) = (pty.controller, pty.user);
-    from_fd(config, window_id, master, slave)
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let input_arbiter = if config.observe_input {
+        match InputArbiter::new(&slave) {
+            Ok(arbiter) => Some(arbiter),
+            Err(error) => {
+                log::warn!("PTY input observation unavailable: {error}");
+                None
+            },
+        }
+    } else {
+        None
+    };
+    spawn(
+        config,
+        window_id,
+        master,
+        slave,
+        None,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        input_arbiter,
+    )
 }
 
 /// Create a new TTY from a PTY's file descriptors.
@@ -250,7 +296,15 @@ pub fn new(config: &Options, window_size: WindowSize, window_id: u64) -> Result<
 ///
 /// Returns an error if the supplied PTY descriptors cannot be configured or the child cannot start.
 pub fn from_fd(config: &Options, window_id: u64, master: OwnedFd, slave: OwnedFd) -> Result<Pty> {
-    spawn(config, window_id, master, slave, None)
+    spawn(
+        config,
+        window_id,
+        master,
+        slave,
+        None,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        None,
+    )
 }
 
 /// Start the shell on `slave`, loading the integration scripts in `integration` when it can.
@@ -260,6 +314,7 @@ fn spawn(
     master: OwnedFd,
     slave: OwnedFd,
     integration: Option<&Path>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))] input_arbiter: Option<InputArbiter>,
 ) -> Result<Pty> {
     let environment = super::setup_env();
     let integration = config
@@ -288,13 +343,47 @@ fn spawn(
         .and_then(|directory| shell_integration::inject(program, args, directory, lookup));
     let args = injection.as_ref().map_or(args, |injection| injection.args.as_slice());
 
-    let mut builder = if config.shell.is_some() {
+    let command = if config.shell.is_some() {
         let mut cmd = Command::new(program);
         cmd.args(args);
         cmd
     } else {
         default_shell_command(&user.shell, &user.user, &user.home, args)
     };
+
+    // SAFETY: master is live, and setting its descriptor status flags does not affect the slave.
+    unsafe { set_nonblocking(master_fd)? };
+    // Subscribe before starting either child so an early controller exit is also observed.
+    let signals = ChildSignals::new()?;
+
+    #[cfg(target_os = "macos")]
+    let (command, input_arbiter, separate_controller) = {
+        let mut input_arbiter = input_arbiter;
+        // These applications use PTY stdio and start workers with their own sandboxes.
+        let separate = config.separate_input_controller
+            || config.shell.is_some()
+                && Path::new(program)
+                    .file_name()
+                    .is_some_and(|name| name == "vrowser" || name == "vvmux");
+        if separate
+            && let Some(arbiter) = &mut input_arbiter
+            && let Err(error) = arbiter.separate_controller(&master)
+        {
+            log::warn!("PTY input controller unavailable: {error}");
+            input_arbiter = None;
+        }
+        let separate_controller =
+            input_arbiter.as_ref().is_some_and(InputArbiter::has_separate_controller);
+        let command = if input_arbiter.is_some() && !separate_controller {
+            super::input_arbiter::protect(&command)
+        } else {
+            command
+        };
+        (command, input_arbiter, separate_controller)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let separate_controller = false;
+    let mut builder = command;
 
     // Setup child stdin/stdout/stderr as slave fd of PTY.
     builder.stdin(slave.try_clone()?);
@@ -309,6 +398,10 @@ fn spawn(
     builder.env("HOME", user.home);
     for (key, value) in &config.env {
         builder.env(key, value);
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if input_arbiter.is_none() {
+        builder.env_remove(super::TERMINAL_INPUT_ENDPOINT_ENV);
     }
     for name in shell_integration::private_env() {
         builder.env_remove(name);
@@ -328,9 +421,16 @@ fn spawn(
         .as_ref()
         .and_then(|path| CString::new(path.as_os_str().as_bytes()).ok());
 
-    // SAFETY: pre_exec uses only async-signal-safe libc calls and prebuilt data, without allocation or locks.
+    #[cfg(target_os = "linux")]
+    let restrict_child = input_arbiter.is_some();
+    // SAFETY: pre_exec uses only async-signal-safe libc calls and prebuilt data, without allocation
+    // or locks.
     unsafe {
         builder.pre_exec(move || {
+            #[cfg(target_os = "linux")]
+            if restrict_child {
+                super::input_arbiter::restrict_child()?;
+            }
             // Create a new process group.
             let err = libc::setsid();
             if err == -1 {
@@ -342,7 +442,9 @@ fn spawn(
                 libc::chdir(working_directory.as_ptr());
             }
 
-            set_controlling_terminal(slave_fd)?;
+            if !separate_controller {
+                set_controlling_terminal(slave_fd)?;
+            }
 
             // No longer need slave/master fds.
             libc::close(slave_fd);
@@ -359,47 +461,29 @@ fn spawn(
         });
     }
 
-    // Prepare signal handling before spawning child.
-    let (signals, sig_id) = {
-        let (sender, recv) = UnixStream::pair()?;
-
-        // Register the recv end of the pipe for SIGCHLD.
-        let sig_id = signal_pipe::register(sigconsts::SIGCHLD, sender)?;
-        recv.set_nonblocking(true)?;
-        (recv, sig_id)
-    };
-
-    match builder.spawn() {
-        Ok(child) => {
-            // SAFETY: the child owns the slave and this Pty owns the live master descriptor passed to fcntl.
-            unsafe {
-                // Maybe this should be done outside of this function so nonblocking
-                // isn't forced upon consumers. Although maybe it should be?
-                set_nonblocking(master_fd)?;
-            }
-
-            Ok(Pty {
-                child,
-                file: File::from(master),
-                #[cfg(target_os = "macos")]
-                gather: None,
-                #[cfg(target_os = "macos")]
-                draining: false,
-                signals,
-                sig_id,
-                shell_integration: injection.map(|injection| injection.shell),
-                _environment: environment,
-            })
-        },
-        Err(err) => Err(Error::new(
+    let child = builder.spawn().map_err(|err| {
+        Error::new(
             err.kind(),
             format!(
                 "Failed to spawn command '{}': {}",
                 builder.get_program().to_string_lossy(),
                 err
             ),
-        )),
-    }
+        )
+    })?;
+    Ok(Pty {
+        child,
+        file: File::from(master),
+        #[cfg(target_os = "macos")]
+        gather: None,
+        #[cfg(target_os = "macos")]
+        draining: false,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        input_arbiter,
+        signals,
+        shell_integration: injection.map(|injection| injection.shell),
+        _environment: environment,
+    })
 }
 
 /// Grace period for the PTY child to exit after SIGHUP before SIGKILL escalation.
@@ -412,7 +496,7 @@ const FORCEFUL_REAP_TIMEOUT: Duration = Duration::from_secs(2);
 const REAP_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// Poll `try_wait` until `timeout` elapses; returns true when the child was reaped.
-fn reap_child(child: &mut Child, timeout: Duration) -> bool {
+pub(super) fn reap_child(child: &mut Child, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         match child.try_wait() {
@@ -425,14 +509,12 @@ fn reap_child(child: &mut Child, timeout: Duration) -> bool {
 
 impl Drop for Pty {
     fn drop(&mut self) {
-        // Make sure the PTY is terminated properly.
-        // SAFETY: kill accepts the scalar child PID and SIGHUP; no Rust references cross the call.
-        unsafe {
-            libc::kill(self.child.id() as i32, libc::SIGHUP);
+        if matches!(self.child.try_wait(), Ok(None)) {
+            // SAFETY: the handle owns an unreaped child and kill takes only scalar arguments.
+            unsafe {
+                libc::kill(self.child.id() as i32, libc::SIGHUP);
+            }
         }
-
-        // Clear signal-hook handler.
-        unregister_signal(self.sig_id);
 
         // Reap with a bound, then escalate to SIGKILL: on macOS the login-wrapped
         // shell can wedge uninterruptibly in concurrent session teardown, and
@@ -469,7 +551,9 @@ impl EventedReadWrite for Pty {
         #[cfg(target_os = "macos")]
         // Read-ahead overlaps PTY reads with parsing. `VIVIDO_PTY_GATHER=0` selects the direct
         // reader instead, for comparisons and as a fallback.
-        if std::env::var_os("VIVIDO_PTY_GATHER").is_none_or(|value| value != "0") {
+        if interest.readable
+            && std::env::var_os("VIVIDO_PTY_GATHER").is_none_or(|value| value != "0")
+        {
             self.draining = false;
             self.gather = Some(super::gather::Gather::new(self.file.try_clone()?)?);
             let gather = self.gather.as_ref().unwrap();
@@ -488,7 +572,7 @@ impl EventedReadWrite for Pty {
             unsafe {
                 poll.add_with_mode(&self.file, interest, poll_opts)?;
                 poll.add_with_mode(
-                    &self.signals,
+                    &self.signals.receiver,
                     Event::readable(PTY_CHILD_EVENT_TOKEN),
                     PollMode::Level,
                 )
@@ -497,7 +581,7 @@ impl EventedReadWrite for Pty {
         if result.is_err() {
             // A failed registration must not leave a reader or a poll source behind.
             let _ = poll.delete(&self.file);
-            let _ = poll.delete(&self.signals);
+            let _ = poll.delete(&self.signals.receiver);
             #[cfg(target_os = "macos")]
             if let Some(mut gather) = self.gather.take() {
                 gather.stop();
@@ -527,7 +611,7 @@ impl EventedReadWrite for Pty {
         poll.modify_with_mode(&self.file, interest, poll_opts)?;
 
         poll.modify_with_mode(
-            &self.signals,
+            &self.signals.receiver,
             Event::readable(PTY_CHILD_EVENT_TOKEN),
             PollMode::Level,
         )
@@ -543,7 +627,7 @@ impl EventedReadWrite for Pty {
             Ok(())
         };
         let file_result = poll.delete(&self.file);
-        let signal_result = poll.delete(&self.signals);
+        let signal_result = poll.delete(&self.signals.receiver);
         #[cfg(target_os = "macos")]
         gather_result?;
         file_result?;
@@ -608,15 +692,38 @@ impl Read for Pty {
 }
 
 impl EventedPty for Pty {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn check_input_peer(&self, peer: InputPeer) -> Result<()> {
+        self.input_arbiter
+            .as_ref()
+            .ok_or_else(|| Error::new(ErrorKind::Unsupported, "PTY input observation is disabled"))?
+            .check_owner(&self.file, self.child.id(), peer)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn observe_input_drain(&self, peer: InputPeer, host_pending: bool) -> Result<InputDrainStatus> {
+        let arbiter = self.input_arbiter.as_ref().ok_or_else(|| {
+            Error::new(ErrorKind::Unsupported, "PTY input observation is disabled")
+        })?;
+        arbiter.observe(&self.file, self.child.id(), peer, host_pending)
+    }
+
     #[inline]
     fn next_child_event(&mut self) -> Option<ChildEvent> {
         // See if there has been a SIGCHLD.
         let mut buf = [0u8; 1];
-        if let Err(err) = self.signals.read(&mut buf) {
+        if let Err(err) = self.signals.receiver.read(&mut buf) {
             if err.kind() != ErrorKind::WouldBlock {
                 error!("Error reading from signal pipe: {err}");
             }
             return None;
+        }
+
+        #[cfg(target_os = "macos")]
+        if self.input_arbiter.as_mut().is_some_and(InputArbiter::controller_exited) {
+            self.input_arbiter = None;
+            // Close the terminal application when its protected controller exits.
+            let _ = self.child.kill();
         }
 
         // Match on the child process.
@@ -626,7 +733,13 @@ impl EventedPty for Pty {
                 None
             },
             Ok(None) => None,
-            Ok(exit_status) => Some(ChildEvent::Exited(exit_status)),
+            Ok(exit_status) => {
+                #[cfg(target_os = "macos")]
+                {
+                    self.input_arbiter = None;
+                }
+                Some(ChildEvent::Exited(exit_status))
+            },
         }
     }
 }
@@ -639,11 +752,18 @@ impl OnResize for Pty {
     fn on_resize(&mut self, window_size: WindowSize) {
         let win = window_size.to_winsize();
 
-        // SAFETY: win is a correctly aligned initialized winsize that remains live throughout ioctl.
+        // SAFETY: win is a correctly aligned initialized winsize that remains live throughout
+        // ioctl.
         let res = unsafe { libc::ioctl(self.file.as_raw_fd(), libc::TIOCSWINSZ, &win as *const _) };
 
         if res < 0 {
             die!("ioctl TIOCSWINSZ failed: {}", Error::last_os_error());
+        }
+        #[cfg(target_os = "macos")]
+        if self.input_arbiter.as_ref().is_some_and(InputArbiter::has_separate_controller) {
+            // SAFETY: The kernel sends SIGWINCH to the controlling foreground group. Forward
+            // it to the separate application using the still-owned child handle's PID.
+            unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGWINCH) };
         }
     }
 }
@@ -667,7 +787,8 @@ impl ToWinsize for WindowSize {
 }
 
 unsafe fn set_nonblocking(fd: c_int) -> Result<()> {
-    // SAFETY: the caller keeps fd open for these scalar fcntl operations; no borrowed memory is passed.
+    // SAFETY: the caller keeps fd open for these scalar fcntl operations; no borrowed memory is
+    // passed.
     let res = unsafe { fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK) };
     if res == 0 { Ok(()) } else { Err(Error::last_os_error()) }
 }
@@ -766,6 +887,52 @@ fn login_command_passes_integration_flags_to_the_shell() {
     assert_eq!(exec, "exec -a -bash /opt/homebrew/bin/bash --posix");
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn losing_the_pty_controller_ends_only_its_application() {
+    if !super::input_protection_available() {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let program = directory.path().join("vrowser");
+    std::os::unix::fs::symlink("/bin/sleep", &program).unwrap();
+    let options = Options {
+        shell: Some(super::Shell::new(
+            program.into_os_string().into_string().unwrap(),
+            vec!["30".into()],
+        )),
+        observe_input: true,
+        ..Options::default()
+    };
+    let size = WindowSize { num_lines: 4, num_cols: 20, cell_width: 1, cell_height: 1 };
+    let mut first = new(&options, size, 1).unwrap();
+    let mut second = new(&options, size, 1).unwrap();
+    let foreground = |pty: &Pty| {
+        // SAFETY: pty owns a live master fd and tcgetpgrp only reads its foreground group.
+        unsafe { libc::tcgetpgrp(pty.file.as_raw_fd()) }
+    };
+    let first_owner = foreground(&first);
+    let second_owner = foreground(&second);
+    assert!(first_owner > 0 && second_owner > 0);
+    assert_ne!(first_owner, second_owner);
+    assert_ne!(first_owner as u32, first.child.id());
+    assert_ne!(second_owner as u32, second.child.id());
+    // SAFETY: first_owner is the retained controller's PID on the first disposable PTY.
+    assert_eq!(unsafe { libc::kill(first_owner, libc::SIGKILL) }, 0);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(ChildEvent::Exited(Some(status))) = first.next_child_event() {
+            assert!(!status.success());
+            break;
+        }
+        assert!(Instant::now() < deadline, "application survived controller loss");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(first.input_arbiter.is_none());
+    assert_eq!(foreground(&second), second_owner);
+    assert!(second.child.try_wait().unwrap().is_none());
+}
+
 /// Real shells started through `spawn` with the integration loaded, read back with the parser
 /// the terminal uses. Each test skips when its shell is not installed.
 // Debug omits user content and native resources, and never acquires application locks.
@@ -839,7 +1006,16 @@ mod shell_integration_tests {
             ..Options::default()
         };
         let pty = openpty(None, None).unwrap();
-        let pty = spawn(&options, 0, pty.controller, pty.user, Some(scripts.path())).unwrap();
+        let pty = spawn(
+            &options,
+            0,
+            pty.controller,
+            pty.user,
+            Some(scripts.path()),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            None,
+        )
+        .unwrap();
         let shell = pty.shell_integration();
         let mut file = pty.file().try_clone().unwrap();
 
@@ -921,7 +1097,8 @@ mod shell_integration_tests {
         // Strict users and their own prompt hooks must keep working.
         let home = home(&[(
             ".bashrc",
-            "set -u\nPS1='READY> '\nVIVIDO_TEST_RC=loaded\nPROMPT_COMMAND='echo \"[hook saw $?]\"'\n",
+            "set -u\nPS1='READY> '\nVIVIDO_TEST_RC=loaded\nPROMPT_COMMAND='echo \"[hook saw \
+             $?]\"'\n",
         )]);
         let (shell, output, reports) = run(
             &bash,
@@ -929,7 +1106,7 @@ mod shell_integration_tests {
             &[("ENV", "/test/env")],
             &[
                 "cd \"$HOME/a b\" && echo \"rc=$VIVIDO_TEST_RC env=[$ENV] \
-                 inject=[${VIVIDO_BASH_INJECT-}] $(shopt -oq posix && echo posix)\"; (exit 3)",
+             inject=[${VIVIDO_BASH_INJECT-}] $(shopt -oq posix && echo posix)\"; (exit 3)",
                 "",
             ],
         );
@@ -1025,7 +1202,7 @@ mod shell_integration_tests {
             home.path(),
             &[("XDG_CONFIG_HOME", config.to_str().unwrap()), ("XDG_DATA_DIRS", "/test/share")],
             &["cd \"$HOME/a b\"; and echo \"rc=$VIVIDO_TEST_RC xdg=[$XDG_DATA_DIRS] \
-                 inject=[$VIVIDO_FISH_INJECT]\"; false"],
+               inject=[$VIVIDO_FISH_INJECT]\"; false"],
         );
 
         assert_eq!(shell, Some(IntegratedShell::Fish));

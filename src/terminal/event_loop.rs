@@ -30,6 +30,14 @@ use vvte::ansi::{self, Timeout as _};
 
 use crate::client_fault::{self, ClientFault, ClientFaultClass};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod input_relay;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod terminal_input;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[doc(inline)]
+pub use terminal_input::{TerminalCommand, TerminalGesture};
+
 /// Max bytes to read from the PTY before forced terminal synchronization.
 pub(crate) const READ_BUFFER_SIZE: usize = 0x10_0000;
 
@@ -52,6 +60,54 @@ pub enum Msg {
         #[cfg(any(unix, windows))]
         /// Optional completion token echoed after the operation finishes.
         completion: Option<u64>,
+    },
+
+    /// Inspect a local claimant at the serialized host-write boundary.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    ObserveInputDrain {
+        /// The kernel identity of the requesting Unix-socket peer.
+        peer: tty::InputPeer,
+        /// One-shot completion, without blocking the PTY worker.
+        result: mpsc::SyncSender<io::Result<tty::InputDrainStatus>>,
+    },
+
+    /// Validate kernel identity without requiring the child to have switched to raw mode yet.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    CheckInputPeer {
+        /// Local socket credentials.
+        peer: tty::InputPeer,
+        /// Completes the authorization request on the PTY worker.
+        reply: mpsc::SyncSender<io::Result<()>>,
+    },
+
+    /// A producer command on its authenticated terminal input connection.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    TerminalControl(TerminalCommand),
+
+    /// Native GUI input with an original legacy encoding.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    TerminalGesture(TerminalGesture),
+
+    /// Parser-generated protocol reply independent of keyboard admission.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    TerminalReply(Cow<'static, [u8]>),
+
+    /// Attach a locally authenticated vvssh keyboard pipe after the outer PTY drain.
+    #[cfg(target_os = "macos")]
+    AttachTerminalRelay {
+        /// The scoped claimant and its bounded link.
+        relay: crate::vivid::terminal_input::relay::Attachment,
+        /// Reports whether the worker admitted the attachment.
+        reply: mpsc::SyncSender<bool>,
+    },
+
+    /// Apply one request from the SSH helper's authenticated input pipe.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    SshInput {
+        /// The bounded keyboard event or terminal bytes.
+        input: input_relay::SshInput,
+        /// Signals when the helper can read another request.
+        admission: mpsc::SyncSender<()>,
     },
 
     /// Indicates that the `EventLoop` should shut down, as Vivido is shutting down.
@@ -87,6 +143,8 @@ pub struct EventLoop<T: tty::EventedPty, U: EventListener> {
     event_proxy: U,
     drain_on_exit: bool,
     ref_test: bool,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    external_reader: bool,
     #[cfg(any(unix, windows))]
     transcript: Arc<Mutex<Transcript>>,
 }
@@ -120,6 +178,8 @@ where
             event_proxy,
             drain_on_exit,
             ref_test,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            external_reader: false,
             #[cfg(any(unix, windows))]
             transcript,
         })
@@ -128,6 +188,11 @@ where
     /// Clone the PTY-worker command sender.
     pub fn channel(&self) -> EventLoopSender {
         EventLoopSender { sender: self.tx.clone(), poller: self.poll.clone() }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn use_external_reader(&mut self) {
+        self.external_reader = true;
     }
 
     /// Drain the channel.
@@ -143,6 +208,19 @@ where
                 } => {
                     // A quarantined pane retains its last safe frame, but client traffic must not
                     // continue accumulating behind the fault boundary.
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    if state.terminal_input.busy() || state.relay_attached() {
+                        if let Some(token) = completion {
+                            self.event_proxy.send_event(Event::PtyWriteRefused(token));
+                        }
+                        #[cfg(target_os = "macos")]
+                        if completion.is_none()
+                            && state.ssh_relay.as_ref().is_some_and(|relay| !relay.legacy(&bytes))
+                        {
+                            state.ssh_relay = None;
+                        }
+                        continue;
+                    }
                     if !*quarantined {
                         state.write_list.push_back(PendingInput {
                             bytes,
@@ -151,12 +229,108 @@ where
                         });
                     }
                 },
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                Msg::ObserveInputDrain { peer, result } => {
+                    let observation = if *quarantined {
+                        Err(io::Error::new(ErrorKind::BrokenPipe, "PTY worker is quarantined"))
+                    } else {
+                        self.pty.observe_input_drain(peer, state.needs_write())
+                    };
+                    let _ = result.try_send(observation);
+                },
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                Msg::CheckInputPeer { peer, reply } => {
+                    let result = if *quarantined {
+                        Err(io::Error::new(ErrorKind::BrokenPipe, "PTY worker is quarantined"))
+                    } else {
+                        self.pty.check_input_peer(peer)
+                    };
+                    let _ = reply.try_send(result);
+                },
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                Msg::TerminalControl(command) => {
+                    if !*quarantined && !state.relay_attached() {
+                        state.terminal_input.command(command, &self.pty, &mut state.write_list);
+                    }
+                },
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                Msg::TerminalGesture(gesture) => {
+                    #[cfg(target_os = "macos")]
+                    if let Some(relay) = &mut state.ssh_relay {
+                        if !relay.gesture(gesture) {
+                            state.ssh_relay = None;
+                        }
+                        continue;
+                    }
+                    if !*quarantined {
+                        state.terminal_input.gesture(gesture, &self.pty, &mut state.write_list);
+                    }
+                },
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                Msg::TerminalReply(bytes) => {
+                    #[cfg(target_os = "macos")]
+                    if let Some(relay) = &state.ssh_relay {
+                        if !relay.reply(&bytes) {
+                            state.ssh_relay = None;
+                        }
+                        continue;
+                    }
+                    if !*quarantined && !bytes.is_empty() {
+                        state.write_list.push_back(PendingInput { bytes, completion: None });
+                    }
+                },
+                #[cfg(target_os = "macos")]
+                Msg::AttachTerminalRelay { mut relay, reply } => {
+                    let ready = !*quarantined
+                        && !state.relay_attached()
+                        && !state.terminal_input.busy()
+                        && self
+                            .pty
+                            .observe_input_drain(relay.peer, state.needs_write())
+                            .is_ok_and(|drain| drain == tty::InputDrainStatus::Empty)
+                        && relay.focus();
+                    if ready {
+                        state.ssh_relay = Some(relay);
+                    }
+                    let _ = reply.try_send(ready);
+                },
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                Msg::SshInput { input, admission } => {
+                    use input_relay::SshInput;
+                    if *quarantined {
+                        continue;
+                    }
+                    match input {
+                        SshInput::Gesture(gesture) => {
+                            state.terminal_input.gesture(gesture, &self.pty, &mut state.write_list);
+                        },
+                        SshInput::Legacy(bytes) if !state.terminal_input.busy() => {
+                            state
+                                .write_list
+                                .push_back(PendingInput { bytes: bytes.into(), completion: None });
+                        },
+                        SshInput::Reply(bytes) => {
+                            state
+                                .write_list
+                                .push_back(PendingInput { bytes: bytes.into(), completion: None });
+                        },
+                        SshInput::LegacyAfterRevocation(bytes) => {
+                            state.deferred_ssh_legacy = Some(bytes);
+                        },
+                        SshInput::Legacy(_) => {},
+                    }
+                    state.ssh_admission = Some(admission);
+                },
                 Msg::Resize {
                     window_size,
                     #[cfg(any(unix, windows))]
                     completion,
                 } => {
                     self.pty.on_resize(window_size);
+                    #[cfg(target_os = "macos")]
+                    if state.ssh_relay.as_ref().is_some_and(|relay| !relay.resize(window_size)) {
+                        state.ssh_relay = None;
+                    }
                     #[cfg(any(unix, windows))]
                     if let Some(token) = completion {
                         self.event_proxy.send_event(Event::PtyResizeComplete(token));
@@ -385,6 +559,10 @@ where
 
             let poll_opts = PollMode::Level;
             let mut interest = PollingEvent::readable(0);
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if self.external_reader {
+                interest.readable = false;
+            }
             let mut quarantined = false;
             let mut registered = true;
 
@@ -408,6 +586,18 @@ where
                 let handler = state.parser.sync_timeout();
                 let timeout =
                     handler.sync_timeout().map(|st| st.saturating_duration_since(Instant::now()));
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                let timeout = match (timeout, state.terminal_input.poll_delay()) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                #[cfg(target_os = "macos")]
+                let timeout = if state.relay_attached() {
+                    let interval = std::time::Duration::from_millis(15);
+                    Some(timeout.map_or(interval, |original| original.min(interval)))
+                } else {
+                    timeout
+                };
 
                 events.clear();
                 if let Err(err) = self.poll.wait(&mut events, timeout) {
@@ -425,12 +615,29 @@ where
                     if state.end_overdue_sync(&mut *self.terminal.lock()) {
                         self.event_proxy.send_event(Event::Wakeup);
                     }
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    if !state.terminal_input.busy() && !state.relay_attached() {
+                        continue;
+                    }
+                    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                     continue;
                 }
 
                 // Handle channel events, if there are any.
                 if !self.drain_recv_channel(&mut state, &mut quarantined) {
                     break;
+                }
+
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                if !quarantined {
+                    let host_pending = state.needs_write();
+                    state.terminal_input.tick(&self.pty, host_pending, &mut state.write_list);
+                }
+                #[cfg(target_os = "macos")]
+                if state.ssh_relay.as_mut().is_some_and(|relay| {
+                    self.pty.observe_input_drain(relay.peer, false).is_err() || !relay.focus()
+                }) {
+                    state.ssh_relay = None;
                 }
 
                 if !registered && !quarantined {
@@ -501,7 +708,8 @@ where
                                     Ok(Ok(_)) => None,
                                     Ok(Err(err)) => Some((ClientFaultClass::PtyIo, err)),
                                     Err(fault) => {
-                                        // Discard pending writes, parser buffers, and marker fragments immediately.
+                                        // Discard pending writes, parser buffers, and marker
+                                        // fragments immediately.
                                         state.reset_client_state();
                                         error!(
                                             "contained client fault {} ({})",
@@ -556,7 +764,8 @@ where
                                         quarantined = true;
                                     },
                                     Err(fault) => {
-                                        // Discard pending writes, parser buffers, and marker fragments immediately.
+                                        // Discard pending writes, parser buffers, and marker
+                                        // fragments immediately.
                                         state.reset_client_state();
                                         error!(
                                             "contained client fault {} ({})",
@@ -579,7 +788,22 @@ where
                 }
 
                 // Register write interest if necessary.
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                if !state.terminal_input.busy()
+                    && let Some(bytes) = state.deferred_ssh_legacy.take()
+                {
+                    state
+                        .write_list
+                        .push_back(PendingInput { bytes: bytes.into(), completion: None });
+                }
                 let needs_write = state.needs_write();
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                if !needs_write
+                    && state.deferred_ssh_legacy.is_none()
+                    && let Some(admission) = state.ssh_admission.take()
+                {
+                    let _ = admission.try_send(());
+                }
                 let write_interest_changed = needs_write != interest.writable;
                 if write_interest_changed {
                     interest.writable = needs_write;
@@ -609,6 +833,9 @@ where
             // The evented instances are not dropped here so deregister them explicitly.
             let _ = self.pty.deregister(&self.poll);
 
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            state.terminal_input.stop();
+
             (self, state)
         })
     }
@@ -633,6 +860,11 @@ struct PendingInput {
 pub struct Notifier(pub EventLoopSender);
 
 impl event::Notify for Notifier {
+    #[cfg(target_os = "macos")]
+    fn notify_terminal_gesture(&self, gesture: TerminalGesture) -> Result<(), EventLoopSendError> {
+        self.0.send(Msg::TerminalGesture(gesture))
+    }
+
     fn notify<B>(&self, bytes: B) -> Result<(), EventLoopSendError>
     where
         B: Into<Cow<'static, [u8]>>,
@@ -697,6 +929,24 @@ pub struct EventLoopSender {
 }
 
 impl EventLoopSender {
+    /// Requests a point-in-time drain observation on the PTY worker.
+    ///
+    /// The caller supplies the connected socket of the authenticated Vivid claimant.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for missing kernel peer credentials or a stopped PTY worker.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn observe_input_drain(
+        &self,
+        socket: &std::os::unix::net::UnixStream,
+    ) -> io::Result<Receiver<io::Result<tty::InputDrainStatus>>> {
+        let peer = tty::InputPeer::from_socket(socket)?;
+        let (result, receiver) = mpsc::sync_channel(1);
+        self.send(Msg::ObserveInputDrain { peer, result }).map_err(io::Error::other)?;
+        Ok(receiver)
+    }
+
     /// Queue a PTY command and wake its polling loop.
     ///
     /// # Errors
@@ -722,6 +972,9 @@ impl std::fmt::Debug for State {
     }
 }
 
+#[cfg(all(test, target_os = "macos"))]
+mod input_arbiter_tests;
+
 #[cfg(test)]
 mod terminal_reply_tests {
     use super::*;
@@ -734,11 +987,14 @@ mod terminal_reply_tests {
     }
 
     fn expect_reply(receiver: &Receiver<Msg>, expected: &[u8]) {
-        let Msg::Input { bytes, completion } = receiver.try_recv().unwrap() else {
-            panic!("expected terminal reply");
+        let reply = receiver.try_recv().unwrap();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let Msg::TerminalReply(bytes) = reply else { panic!("expected terminal reply") };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let Msg::Input { bytes, completion: None } = reply else {
+            panic!("expected terminal reply")
         };
         assert_eq!(bytes.as_ref(), expected);
-        assert_eq!(completion, None);
     }
 
     #[test]
@@ -848,6 +1104,14 @@ fn wakeup_needed(
 /// Contains list of items to write, current write state, etc. Anything that
 /// would otherwise be mutated on the `EventLoop` goes here.
 pub struct State {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    terminal_input: terminal_input::Arbiter,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    ssh_admission: Option<mpsc::SyncSender<()>>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    deferred_ssh_legacy: Option<Vec<u8>>,
+    #[cfg(target_os = "macos")]
+    ssh_relay: Option<crate::vivid::terminal_input::relay::Attachment>,
     write_list: VecDeque<PendingInput>,
     writing: Option<Writing>,
     /// Dispatches synchronized updates as they arrive; `Term` and the read loop keep them from
@@ -863,6 +1127,14 @@ pub struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            terminal_input: terminal_input::Arbiter::default(),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            ssh_admission: None,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            deferred_ssh_legacy: None,
+            #[cfg(target_os = "macos")]
+            ssh_relay: None,
             write_list: VecDeque::new(),
             writing: None,
             parser: ansi::Processor::with_unbuffered_sync(),
@@ -875,6 +1147,14 @@ impl Default for State {
 }
 
 impl State {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn relay_attached(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return self.ssh_relay.is_some();
+        #[cfg(target_os = "linux")]
+        false
+    }
+
     /// Whether a synchronized update is pending, so the screen must not be presented yet.
     fn synchronized(&self) -> bool {
         self.parser.sync_timeout().pending_timeout()
@@ -914,6 +1194,17 @@ impl State {
     }
 
     fn reset_client_state(&mut self) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        self.terminal_input.stop();
+        #[cfg(target_os = "macos")]
+        {
+            self.ssh_relay = None;
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            self.ssh_admission = None;
+            self.deferred_ssh_legacy = None;
+        }
         self.write_list.clear();
         self.writing = None;
         self.parser = ansi::Processor::with_unbuffered_sync();

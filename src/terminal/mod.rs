@@ -23,3 +23,6 @@ mod ref_tests;
 pub use crate::terminal::grid::Grid;
 pub use crate::terminal::term::Term;
 pub use vvte;
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) mod ssh_input_helper;

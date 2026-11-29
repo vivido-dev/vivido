@@ -143,6 +143,12 @@ impl UiConfig {
             drain_on_exit: false,
             env: self.env.clone(),
             shell_integration: self.terminal.shell_integration,
+            #[cfg(target_os = "macos")]
+            observe_input: self.terminal.typed_input,
+            #[cfg(target_os = "macos")]
+            separate_input_controller: false,
+            #[cfg(target_os = "linux")]
+            observe_input: false,
             #[cfg(target_os = "windows")]
             escape_args: false,
         }

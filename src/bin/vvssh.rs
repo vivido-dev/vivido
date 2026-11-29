@@ -16,23 +16,29 @@ mod askpass;
 mod media;
 #[path = "vvssh/mesh.rs"]
 mod mesh;
+#[cfg(target_os = "macos")]
+#[path = "vvssh/terminal_input.rs"]
+mod terminal_input;
 
 use askpass::CredentialBroker;
 
 const REALTIME_READY: &[u8; 16] = b"VIVID-REAL-READY";
 const BULK_READY: &[u8; 16] = b"VIVID-BULK-READY";
+const SHARED_VIVID_READY: &[u8; 16] = b"VIVID-CTRL-READY";
 
 const HELP: &str = r#"Forward the current Vivido window's Vivid endpoint over SSH.
 
 Usage: vvssh [SSH_OPTIONS] DESTINATION [REMOTE_SHELL [ARGUMENTS...]]
 
 vvssh option:
-  --shared-media-transport    Carry media on the interactive SSH TCP connection (legacy mode).
+  --shared-media-transport    Share one SSH connection for Vivid control and media.
+                             An active typed-input helper uses its own connection.
   --separate-media-transport  Use independent realtime and bulk SSH connections (default).
   --no-receive-drops          Do not start the optional remote vvreceive helper.
   --mic                       Prepare a remote microphone (Linux/macOS; requires vvmic).
   --raster-keyboard           Forward the hosting raster app's keyboard service (POSIX remote).
   --no-agent-mesh             Do not bridge the agent mesh to the remote host.
+  --terminal-input            Opt in to a Linux helper-owned PTY from an opted-in macOS pane.
 
 When `vvagent` is installed on both ends, vvssh also bridges the agent mesh over a separate SSH
 connection, so agents here can message agents there. It reconnects after a drop using only
@@ -59,6 +65,7 @@ enum RemotePlatform {
 
 struct SshInvocation {
     keyboard_endpoint: Option<String>,
+    input_helper: Option<String>,
     connection: Vec<OsString>,
     remote_shell: Vec<OsString>,
 }
@@ -103,6 +110,20 @@ fn main() -> ExitCode {
 
 fn run() -> Result<u8, String> {
     let mut arguments = env::args_os().skip(1).collect::<Vec<_>>();
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if arguments.len() == 1
+        && (arguments[0] == "--__terminal-input-probe" || arguments[0] == "--__pane-input-probe")
+    {
+        return Ok(if vivido::binary::ssh_terminal_input_supported() { 25 } else { 1 });
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if arguments.first().is_some_and(|argument| {
+        argument == "--__terminal-input-helper" || argument == "--__pane-input-helper"
+    }) {
+        let pane = arguments.remove(0) == "--__pane-input-helper";
+        return vivido::binary::ssh_terminal_input_helper(arguments, pane)
+            .map_err(|error| error.to_string());
+    }
     if arguments.len() == 1 && matches_argument(&arguments[0], &["-h", "--help"]) {
         print!("{HELP}");
         return Ok(0);
@@ -115,6 +136,7 @@ fn run() -> Result<u8, String> {
     let receive_drops = take_receive_drop_flag(&mut arguments);
     let microphone = take_microphone_flag(&mut arguments);
     let agent_mesh = !take_leading_flag(&mut arguments, "--no-agent-mesh");
+    let typed_input = take_leading_flag(&mut arguments, "--terminal-input");
     let keyboard = take_leading_flag(&mut arguments, "--raster-keyboard");
     let mut invocation = parse_ssh_invocation(arguments)?;
     if keyboard && invocation.remote_shell.is_empty() {
@@ -167,6 +189,36 @@ fn run() -> Result<u8, String> {
     let credential_broker = CredentialBroker::new(std::process::id(), nonce)
         .map_err(|error| format!("could not initialize SSH credential broker: {error}"))?;
     let remote_platform = detect_remote_platform(&credential_broker, &ssh, &invocation.connection)?;
+    #[cfg(target_os = "macos")]
+    let input_relay = if typed_input && !keyboard && remote_platform == RemotePlatform::Posix {
+        if let Some(socket) = terminal_input::local_endpoint() {
+            let helper = env::var("VVSSH_REMOTE_INPUT_HELPER").unwrap_or_else(|_| "vvssh".into());
+            let program = shell_quote(&helper);
+            let probe = format!(
+                "test \"$(uname -s)\" = Linux && command -v {program} >/dev/null 2>&1 && \
+                 {program} --__terminal-input-probe"
+            );
+            if remote_probe_status(
+                &credential_broker,
+                &ssh,
+                &invocation.connection,
+                "probe-terminal-input",
+                &probe,
+            )? == Some(25)
+            {
+                invocation.input_helper = Some(helper);
+                Some(socket)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "macos"))]
+    let _ = typed_input;
     if microphone {
         if remote_platform == RemotePlatform::Windows {
             return Err("--mic supports remote Linux and macOS only".into());
@@ -256,15 +308,23 @@ fn run() -> Result<u8, String> {
     });
     // In keyboard mode ssh inherits the compositor's dedicated lifetime pipe.
     // Its EOF reaches the remote app even when the local wrapper dies first.
-    let status =
-        match credential_broker.command(&ssh, "interactive").args(&built.interactive).status() {
-            Ok(status) => status,
-            Err(error) => {
-                drop(media);
-                let _ = cleanup_remote_paths(&credential_broker, &ssh, &built, remote_platform);
-                return Err(format!("could not run {}: {error}", Path::new(&ssh).display()));
-            },
-        };
+    let mut command = credential_broker.command(&ssh, "interactive");
+    command.args(&built.interactive);
+    #[cfg(target_os = "macos")]
+    let status = match input_relay {
+        Some(socket) => terminal_input::run(&mut command, &socket),
+        None => command.status(),
+    };
+    #[cfg(not(target_os = "macos"))]
+    let status = command.status();
+    let status = match status {
+        Ok(status) => status,
+        Err(error) => {
+            drop(media);
+            let _ = cleanup_remote_paths(&credential_broker, &ssh, &built, remote_platform);
+            return Err(format!("could not run {}: {error}", Path::new(&ssh).display()));
+        },
+    };
 
     if let Some(lane) = mesh_lane {
         lane.stop();
@@ -409,7 +469,12 @@ fn parse_ssh_invocation(arguments: Vec<OsString>) -> Result<SshInvocation, Strin
         if options_done || !argument.starts_with('-') || argument == "-" {
             let connection = arguments[..=index].to_vec();
             let remote_shell = arguments[index + 1..].to_vec();
-            return Ok(SshInvocation { connection, remote_shell, keyboard_endpoint: None });
+            return Ok(SshInvocation {
+                connection,
+                remote_shell,
+                keyboard_endpoint: None,
+                input_helper: None,
+            });
         }
         if argument == "--" {
             options_done = true;
@@ -542,6 +607,8 @@ fn build_posix_ssh_arguments(
     receive_drops: bool,
 ) -> Result<BuiltSshArguments, String> {
     let keyboard = invocation.keyboard_endpoint.is_some();
+    let helper = invocation.input_helper.as_deref();
+    let isolate_shared_vivid = helper.is_some() && !separate_media;
     let prefix = if keyboard { "vvkb" } else { "vvssh" };
     let directory = format!("/tmp/{prefix}-{process_id}-{nonce}");
     let remote_socket = format!("{directory}/control.sock");
@@ -563,17 +630,23 @@ fn build_posix_ssh_arguments(
         })
         .unwrap_or_default();
     let receiver = if receive_drops {
-        "if command -v vvreceive >/dev/null 2>&1; then _vvreceive_ready=0; trap '_vvreceive_ready=1' USR1; vvreceive --shell-pid $$ --signal-ready </dev/null >/dev/null 2>&1 & _vvreceive_pid=$!; while [ \"$_vvreceive_ready\" -eq 0 ] && kill -0 \"$_vvreceive_pid\" 2>/dev/null; do sleep 0.01; done; trap - USR1; unset _vvreceive_ready _vvreceive_pid; fi; "
+        "if command -v vvreceive >/dev/null 2>&1; then _vvreceive_ready=0; trap \
+         '_vvreceive_ready=1' USR1; vvreceive --shell-pid $$ --signal-ready </dev/null >/dev/null \
+         2>&1 & _vvreceive_pid=$!; while [ \"$_vvreceive_ready\" -eq 0 ] && kill -0 \
+         \"$_vvreceive_pid\" 2>/dev/null; do sleep 0.01; done; trap - USR1; unset _vvreceive_ready \
+         _vvreceive_pid; fi; "
     } else {
         ""
     };
     // OpenSSH forwards the terminal name with the PTY request, but not Vivido's locally
     // materialized terminfo database. Keep the richer entry when it is installed remotely and
     // otherwise select the compatible system entry before the login shell starts.
-    let remote_term = "case \"${TERM-}\" in vivido|vivido-direct) if ! command -v infocmp >/dev/null 2>&1 || ! infocmp \"$TERM\" >/dev/null 2>&1; then TERM=xterm-256color; export TERM; fi;; esac; ";
+    let remote_term = "case \"${TERM-}\" in vivido|vivido-direct) if ! command -v infocmp \
+                       >/dev/null 2>&1 || ! infocmp \"$TERM\" >/dev/null 2>&1; then \
+                       TERM=xterm-256color; export TERM; fi;; esac; ";
     let login_shell = posix_login_shell(&invocation.remote_shell)?;
     let mut connection = invocation.connection;
-    if keyboard {
+    if keyboard || helper.is_some() {
         // Override even an explicit -t on the user's command: the credential
         // provisioning stream and the application lifetime stream require no PTY.
         let mut index = 0;
@@ -584,25 +657,48 @@ fn build_posix_ssh_arguments(
             }
             index += if argument.len() == 2 && ssh_option_takes_value(&argument) { 2 } else { 1 };
         }
-        connection.insert(index, "-T".into());
+        if helper.is_some() {
+            // An explicit -S can override -o ControlPath. Set it last so the terminal and
+            // forwarded Vivid streams cannot join the same preexisting SSH master.
+            connection.splice(index..index, ["-S".into(), "none".into(), "-T".into()]);
+        } else {
+            connection.insert(index, "-T".into());
+        }
     }
     let credentials = shell_quote(&secret_file);
     let mut setup = connection.clone();
     let quoted_directory = shell_quote(&directory);
-    setup.push(format!("umask 077 && mkdir {quoted_directory} && {{ cat > {credentials} || {{ rm -f {credentials}; rmdir {quoted_directory}; exit 1; }}; }}").into());
+    setup.push(
+        format!(
+            "umask 077 && mkdir {quoted_directory} && {{ cat > {credentials} || {{ rm -f \
+             {credentials}; rmdir {quoted_directory}; exit 1; }}; }}"
+        )
+        .into(),
+    );
     let discover = if keyboard {
         let socket = shell_quote(&format!("{directory}/keyboard.sock"));
         format!(
-            "{{ IFS= read -r VIVID_ROOT_SECRET && IFS= read -r VIVID_GUI_KEYBOARD_OWNER; }} < {credentials} && rm -f {credentials} && export VIVID_GUI_KEYBOARD_ENDPOINT={socket} VIVID_GUI_KEYBOARD_OWNER"
+            "{{ IFS= read -r VIVID_ROOT_SECRET && IFS= read -r VIVID_GUI_KEYBOARD_OWNER; }} < \
+             {credentials} && rm -f {credentials} && export VIVID_GUI_KEYBOARD_ENDPOINT={socket} \
+             VIVID_GUI_KEYBOARD_OWNER"
         )
     } else {
         format!("VIVID_ROOT_SECRET=$(cat {credentials}) && rm -f {credentials}")
     };
-    let login_shell = if keyboard {
+    let login_shell = if let Some(helper) = helper {
+        let program = shell_quote(helper);
+        let app = shell_quote(&login_shell);
+        format!(
+            "TERM=${{TERM:-xterm-256color}}; export TERM; exec {program} \
+             --__terminal-input-helper sh -c {app}"
+        )
+    } else if keyboard {
         // The application cannot consume keyboard provisioning or terminal input.
         // Preserve stdin for the EOF watcher even under POSIX background-job rules.
         format!(
-            "exec 3<&0; ({login_shell}) </dev/null 3<&- & app=$!; (IFS= read -r closed <&3; kill -TERM \"$app\" 2>/dev/null) & watcher=$!; wait \"$app\"; result=$?; kill \"$watcher\" 2>/dev/null; exit \"$result\""
+            "exec 3<&0; ({login_shell}) </dev/null 3<&- & app=$!; (IFS= read -r closed <&3; kill \
+             -TERM \"$app\" 2>/dev/null) & watcher=$!; wait \"$app\"; result=$?; kill \
+             \"$watcher\" 2>/dev/null; exit \"$result\""
         )
     } else {
         login_shell
@@ -613,12 +709,14 @@ fn build_posix_ssh_arguments(
     let cleanup = shell_quote(&posix_cleanup(&directory));
     let launch = shell_quote(&format!("{remote_term}{receiver}{login_shell}"));
     let remote_command = format!(
-        "trap {cleanup} 0; trap 'exit 129' HUP; trap 'exit 143' TERM; {discover} && export VIVID_ROOT_SECRET && export VIVID_REMOTE=1{anchor_transport} VIVID_ENDPOINT_CONTROL={}{media_environment} || exit 1; sh -c {launch}; result=$?; exit \"$result\"",
+        "trap {cleanup} 0; trap 'exit 129' HUP; trap 'exit 143' TERM; {discover} && export \
+         VIVID_ROOT_SECRET && export VIVID_REMOTE=1{anchor_transport} \
+         VIVID_ENDPOINT_CONTROL={}{media_environment} || exit 1; sh -c {launch}; result=$?; exit \
+         \"$result\"",
         shell_quote(&remote_endpoint),
     );
-    let remote_forward = format!("{remote_socket}:{local_target}");
     let mut arguments = vec![
-        OsString::from("-tt"),
+        OsString::from(if keyboard || helper.is_some() { "-T" } else { "-tt" }),
         OsString::from("-o"),
         // Match the media lanes: idle terminal/control traffic must keep its own TCP flow alive.
         OsString::from("ServerAliveInterval=15"),
@@ -630,16 +728,30 @@ fn build_posix_ssh_arguments(
         OsString::from("StreamLocalBindMask=0177"),
         OsString::from("-o"),
         OsString::from("StreamLocalBindUnlink=yes"),
-        OsString::from("-R"),
-        OsString::from(remote_forward),
     ];
+    if isolate_shared_vivid {
+        // Preserve user and config forwards on the shared Vivid connection only. The
+        // helper's terminal output must never queue behind bytes from those forwards.
+        arguments.extend(["-o".into(), "ClearAllForwardings=yes".into()]);
+    } else {
+        arguments.extend(["-R".into(), format!("{remote_socket}:{local_target}").into()]);
+    }
     if let Some(endpoint) = &invocation.keyboard_endpoint {
         arguments.extend(["-R".into(), format!("{directory}/keyboard.sock:{endpoint}").into()]);
-        arguments[0] = "-T".into();
     }
     arguments.extend(connection.iter().cloned());
     arguments.push(OsString::from(remote_command));
     let mut media = Vec::new();
+    if isolate_shared_vivid {
+        media.push(posix_media_forward(
+            &connection,
+            &local_target,
+            "shared-vivid",
+            remote_socket,
+            "VIVID-CTRL-READY",
+            SHARED_VIVID_READY,
+        ));
+    }
     if let Some(socket) = realtime_socket {
         media.push(posix_media_forward(
             &connection,
@@ -796,7 +908,10 @@ fn windows_media_forward(
     // disappear when that incidental stream reached EOF even though the interactive session was
     // still live; the next track generation then saw WSAECONNREFUSED.
     arguments.push(powershell_encoded_command(&format!(
-        "$output=[Console]::OpenStandardOutput(); $marker=[Text.Encoding]::ASCII.GetBytes('{ready_text}'); $output.Write($marker,0,$marker.Length); $output.Flush(); [Threading.Thread]::Sleep([Threading.Timeout]::Infinite)"
+        "$output=[Console]::OpenStandardOutput(); \
+         $marker=[Text.Encoding]::ASCII.GetBytes('{ready_text}'); \
+         $output.Write($marker,0,$marker.Length); $output.Flush(); \
+         [Threading.Thread]::Sleep([Threading.Timeout]::Infinite)"
     )));
     MediaForward { lane, arguments, ready_marker }
 }
@@ -844,15 +959,15 @@ fn windows_remote_ports(process_id: u32, nonce: u128) -> (u16, u16, u16) {
 fn windows_setup_script(secret_directory: &str) -> String {
     let directory = powershell_quote(secret_directory);
     format!(
-        "$ErrorActionPreference='Stop'; \
-         $directory=Join-Path ([IO.Path]::GetTempPath()) {directory}; \
-         [IO.Directory]::CreateDirectory($directory) | Out-Null; \
-         $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value; \
-         & (Join-Path $env:SystemRoot 'System32\\icacls.exe') $directory '/inheritance:r' '/grant:r' ('*'+$sid+':(OI)(CI)(F)') | Out-Null; \
-         if ($LASTEXITCODE -ne 0) {{ throw 'could not protect Vivid secret directory' }}; \
-         $path=Join-Path $directory 'root.secret'; \
-         $file=[IO.File]::Open($path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None); \
-         try {{ [Console]::OpenStandardInput().CopyTo($file) }} finally {{ $file.Dispose() }}"
+        "$ErrorActionPreference='Stop'; $directory=Join-Path ([IO.Path]::GetTempPath()) \
+         {directory}; [IO.Directory]::CreateDirectory($directory) | Out-Null; \
+         $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value; & (Join-Path \
+         $env:SystemRoot 'System32\\icacls.exe') $directory '/inheritance:r' '/grant:r' \
+         ('*'+$sid+':(OI)(CI)(F)') | Out-Null; if ($LASTEXITCODE -ne 0) {{ throw 'could not \
+         protect Vivid secret directory' }}; $path=Join-Path $directory 'root.secret'; \
+         $file=[IO.File]::Open($path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.\
+         FileShare]::None); try {{ [Console]::OpenStandardInput().CopyTo($file) }} finally {{ \
+         $file.Dispose() }}"
     )
 }
 
@@ -874,7 +989,9 @@ fn windows_login_script(
         })
         .unwrap_or_default();
     let launch = if remote_shell.is_empty() {
-        "$shell=(Get-ItemProperty -LiteralPath 'HKLM:\\SOFTWARE\\OpenSSH' -Name DefaultShell -ErrorAction SilentlyContinue).DefaultShell; if ([string]::IsNullOrWhiteSpace($shell)) { $shell=$env:COMSPEC }; & $shell"
+        "$shell=(Get-ItemProperty -LiteralPath 'HKLM:\\SOFTWARE\\OpenSSH' -Name DefaultShell \
+         -ErrorAction SilentlyContinue).DefaultShell; if ([string]::IsNullOrWhiteSpace($shell)) { \
+         $shell=$env:COMSPEC }; & $shell"
             .to_owned()
     } else {
         let arguments = remote_shell
@@ -889,15 +1006,14 @@ fn windows_login_script(
         format!("& {}", arguments.join(" "))
     };
     Ok(format!(
-        "$ErrorActionPreference='Stop'; \
-         $directory=Join-Path ([IO.Path]::GetTempPath()) {directory}; \
-         $path=Join-Path $directory 'root.secret'; \
-         try {{ $secret=[IO.File]::ReadAllText($path) }} finally {{ Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }}; \
-         if ([string]::IsNullOrEmpty($secret)) {{ throw 'empty Vivid root secret' }}; \
-         $env:VIVID_ROOT_SECRET=$secret; $secret=$null; \
+        "$ErrorActionPreference='Stop'; $directory=Join-Path ([IO.Path]::GetTempPath()) \
+         {directory}; $path=Join-Path $directory 'root.secret'; try {{ \
+         $secret=[IO.File]::ReadAllText($path) }} finally {{ Remove-Item -LiteralPath $path \
+         -Force -ErrorAction SilentlyContinue }}; if ([string]::IsNullOrEmpty($secret)) {{ throw \
+         'empty Vivid root secret' }}; $env:VIVID_ROOT_SECRET=$secret; $secret=$null; \
          $env:VIVID_REMOTE='1'; $env:VIVID_ANCHOR_TRANSPORT='conpty'; \
-         $env:VIVID_ENDPOINT_CONTROL={control_endpoint}; \
-         {media_environment}{launch}; exit $LASTEXITCODE"
+         $env:VIVID_ENDPOINT_CONTROL={control_endpoint}; {media_environment}{launch}; exit \
+         $LASTEXITCODE"
     ))
 }
 
@@ -921,10 +1037,9 @@ fn local_forward_target(endpoint: &str) -> Result<String, String> {
             ));
         }
         if local_socket.contains(':') {
-            return Err(
-                "VIVID_ENDPOINT_CONTROL socket path contains ':' and cannot be forwarded by OpenSSH"
-                    .into(),
-            );
+            return Err("VIVID_ENDPOINT_CONTROL socket path contains ':' and cannot be forwarded \
+                        by OpenSSH"
+                .into());
         }
         return Ok(local_socket.to_owned());
     }
@@ -962,8 +1077,8 @@ fn cleanup_remote_command(directory: &str, remote_platform: RemotePlatform) -> O
         RemotePlatform::Windows => {
             let directory = powershell_quote(directory);
             powershell_encoded_command(&format!(
-                "$directory=Join-Path ([IO.Path]::GetTempPath()) {directory}; \
-                 Remove-Item -LiteralPath $directory -Recurse -Force -ErrorAction SilentlyContinue"
+                "$directory=Join-Path ([IO.Path]::GetTempPath()) {directory}; Remove-Item \
+                 -LiteralPath $directory -Recurse -Force -ErrorAction SilentlyContinue"
             ))
         },
     }
@@ -973,7 +1088,8 @@ fn cleanup_remote_command(directory: &str, remote_platform: RemotePlatform) -> O
 fn posix_cleanup(directory: &str) -> String {
     let dir = shell_quote(directory);
     format!(
-        "rm -f {dir}/credentials {dir}/control.sock {dir}/realtime.sock {dir}/bulk.sock {dir}/keyboard.sock; if test -d {dir}; then rmdir {dir}; fi"
+        "rm -f {dir}/credentials {dir}/control.sock {dir}/realtime.sock {dir}/bulk.sock \
+         {dir}/keyboard.sock; if test -d {dir}; then rmdir {dir}; fi"
     )
 }
 
@@ -988,8 +1104,91 @@ mod tests {
     fn invocation(connection: &[&str], remote_shell: &[&str]) -> SshInvocation {
         SshInvocation {
             keyboard_endpoint: None,
+            input_helper: None,
             connection: connection.iter().map(OsString::from).collect(),
             remote_shell: remote_shell.iter().map(OsString::from).collect(),
+        }
+    }
+
+    #[test]
+    fn helper_pipe_is_explicit_and_does_not_request_an_openssh_pty() {
+        let target = "/tmp/local-control.sock".to_owned();
+        let argv = ["-p", "3333", "-t", "user@host"];
+        let mut opted_in = invocation(&argv, &["app", "arg with space"]);
+        opted_in.input_helper = Some("/tmp/p04 test/vvssh".into());
+        let opted_in =
+            build_posix_ssh_arguments(opted_in, target.clone(), 12, 34, false, false).unwrap();
+        assert_eq!(opted_in.interactive.first().unwrap(), "-T");
+        assert_eq!(opted_in.interactive.iter().rev().nth(2).unwrap(), "-T");
+        assert!(
+            opted_in
+                .interactive
+                .last()
+                .unwrap()
+                .to_string_lossy()
+                .contains("--__terminal-input-helper")
+        );
+        let fallback =
+            build_posix_ssh_arguments(invocation(&argv, &[]), target, 12, 34, false, false)
+                .unwrap();
+        assert_eq!(fallback.interactive.first().unwrap(), "-tt");
+        assert!(fallback.media.is_empty());
+        assert!(
+            fallback.interactive.iter().any(|argument| argument
+                == "/tmp/vvssh-12-34/control.sock:/tmp/local-control.sock")
+        );
+        assert!(
+            !fallback
+                .interactive
+                .last()
+                .unwrap()
+                .to_string_lossy()
+                .contains("--__terminal-input-helper")
+        );
+    }
+
+    #[test]
+    fn typed_shared_mode_forwards_vivid_and_user_ports_on_one_peer_connection() {
+        let mut invocation = invocation(
+            &[
+                "-p",
+                "3333",
+                "-S",
+                "/tmp/existing-master",
+                "-L",
+                "12345:localhost:12346",
+                "--",
+                "host",
+            ],
+            &[],
+        );
+        invocation.input_helper = Some("vvssh".into());
+        let built =
+            build_posix_ssh_arguments(invocation, "/tmp/local.sock".into(), 12, 34, false, true)
+                .unwrap();
+        let [forward] = built.media.as_slice() else {
+            panic!("shared mode must use one Vivid forward");
+        };
+        assert_eq!(forward.lane, "shared-vivid");
+        assert_eq!(forward.ready_marker, SHARED_VIVID_READY);
+        assert!(forward.arguments.iter().any(|argument| argument == "12345:localhost:12346"));
+        assert!(
+            forward
+                .arguments
+                .iter()
+                .any(|argument| { argument == "/tmp/vvssh-12-34/control.sock:/tmp/local.sock" })
+        );
+        assert!(!forward.arguments.iter().any(|argument| argument == "ClearAllForwardings=yes"));
+
+        assert!(built.interactive.iter().any(|argument| argument == "ClearAllForwardings=yes"));
+        assert!(!built.interactive.iter().any(|argument| argument == "-R"));
+        let command = built.interactive.last().unwrap().to_string_lossy();
+        assert!(command.contains("VIVID_ENDPOINT_CONTROL="));
+        assert!(!command.contains("VIVID_ENDPOINT_BULK="));
+        assert!(!command.contains("VIVID_ENDPOINT_REALTIME="));
+        let ssh_end = ["-S", "none", "-T", "--", "host"].map(OsString::from);
+        for args in [&built.interactive, &forward.arguments] {
+            assert!(args[..args.len() - 1].ends_with(&ssh_end));
         }
     }
 

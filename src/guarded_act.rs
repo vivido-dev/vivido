@@ -124,6 +124,16 @@ impl ActState {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn refuse_input(&mut self, token: u64) {
+        if self.pending().is_some_and(|pending| pending.token == token) {
+            self.finish(Err(IpcError::new(
+                "input_claimed",
+                "terminal input has an active claimant",
+            )));
+        }
+    }
+
     fn finish(&mut self, result: Result<Value, IpcError>) {
         let Some(Receipt { outcome, .. }) = &mut self.last else { return };
         if let Outcome::Pending(p) = outcome {

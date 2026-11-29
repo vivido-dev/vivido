@@ -29,6 +29,8 @@ pub struct Terminal {
     /// Start bash, zsh, fish, and PowerShell with Vivido's integration loaded, so they report
     /// their prompts, commands, and working directory.
     pub shell_integration: bool,
+    /// Opt into the macOS host-owned terminal input path at pane launch.
+    pub typed_input: bool,
 }
 
 impl Default for Terminal {
@@ -43,6 +45,7 @@ impl Default for Terminal {
             notify_on_command_finish_after: 5,
             shell: None,
             shell_integration: true,
+            typed_input: false,
         }
     }
 }
@@ -125,8 +128,8 @@ impl<'de> Deserialize<'de> for SerdeOsc52 {
                     "copypaste" => (ClipboardAccess::Allow, ClipboardAccess::Allow),
                     _ => {
                         return Err(de::Error::custom(format!(
-                            "unknown osc52 mode `{mode}`; use a table such as \
-                             {{ read = \"ask\", write = \"allow\" }}"
+                            "unknown osc52 mode `{mode}`; use a table such as {{ read = \"ask\", \
+                             write = \"allow\" }}"
                         )));
                     },
                 };
@@ -175,7 +178,8 @@ impl_config_deserialize!(Terminal {
     notify_on_command_finish_action,
     notify_on_command_finish_after,
     shell: option,
-    shell_integration
+    shell_integration,
+    typed_input
 });
 impl_config_deserialize!(NotifyOnCommandFinishAction { bell, notify });
 impl_config_deserialize_enum!(NotifyOnCommandFinish { Never, Unfocused, Always });
@@ -205,6 +209,12 @@ mod tests {
         assert!(
             !toml::from_str::<Terminal>("shell_integration = false").unwrap().shell_integration
         );
+    }
+
+    #[test]
+    fn typed_input_requires_explicit_opt_in() {
+        assert!(!toml::from_str::<Terminal>("").unwrap().typed_input);
+        assert!(toml::from_str::<Terminal>("typed_input = true").unwrap().typed_input);
     }
 
     #[test]
@@ -260,9 +270,8 @@ mod tests {
     #[test]
     fn command_finish_config_parses_modes_actions_and_threshold() {
         let terminal = toml::from_str::<Terminal>(
-            "notify_on_command_finish = \"unfocused\"\n\
-             notify_on_command_finish_action = { bell = false, notify = true }\n\
-             notify_on_command_finish_after = 30",
+            "notify_on_command_finish = \"unfocused\"\nnotify_on_command_finish_action = { bell = \
+             false, notify = true }\nnotify_on_command_finish_after = 30",
         )
         .unwrap();
         assert_eq!(terminal.notify_on_command_finish, super::NotifyOnCommandFinish::Unfocused);
@@ -291,8 +300,8 @@ mod tests {
         use super::{NotifyOnCommandFinish, NotifyOnCommandFinishAction};
 
         let terminal = toml::from_str::<Terminal>(
-            "notify_on_command_finish = \"unfocused\"\n\
-             notify_on_command_finish_action = { bell = true, notify = true }",
+            "notify_on_command_finish = \"unfocused\"\nnotify_on_command_finish_action = { bell = \
+             true, notify = true }",
         )
         .unwrap();
         let both = NotifyOnCommandFinishAction { bell: true, notify: true };

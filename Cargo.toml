@@ -115,6 +115,7 @@ vivid_sdk = { version = "1.5", path = "../vivid_sdk", features = [
   "accessible-text",
   "vector-texture",
   "local-control",
+  "terminal-input-carrier",
   "video-decode",
   "audio-decode",
   "audio-output",

@@ -47,6 +47,8 @@ pub struct Reader {
     maximum: u32,
     sequence: u64,
     first_record: bool,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    terminal_input_route: bool,
     handshake_deadline: Option<Instant>,
     record_idle_timeout: Option<Duration>,
 }
@@ -97,12 +99,19 @@ impl Reader {
                 },
                 sequence: 0,
                 first_record: true,
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                terminal_input_route: false,
                 handshake_deadline: Some(handshake_deadline),
                 record_idle_timeout: None,
             },
             preface,
             bytes,
         ))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn set_terminal_input_route(&mut self, enabled: bool) {
+        self.terminal_input_route = enabled;
     }
 
     /// Lift the handshake deadline once this connection's peer has been authenticated.
@@ -198,6 +207,22 @@ impl Reader {
             &mut bytes,
         )?;
         let header = RecordHeader::decode(bytes);
+        if vivid_protocol::terminal_input::is_record(header.record_type) {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let allowed = self.terminal_input_route
+                && kind == ConnectionKind::Lane
+                && header.flags == 0
+                && header.body_length <= vivid_protocol::terminal_input::MAX_BODY;
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let allowed = false;
+            if !allowed {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid terminal input route or header",
+                ));
+            }
+        }
+
         if header.flags & !RECORD_KNOWN_FLAGS != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -674,7 +699,8 @@ mod tests {
         let length = 4 * BODY_READ_CHUNK;
         let (mut client, server) = stream_pair();
         client.write_all(&encode_preface(ConnectionKind::Track, HARD_MAX_RECORD_BODY)).unwrap();
-        // The pair's socket buffer is smaller than the records, so the writer cannot be this thread.
+        // The pair's socket buffer is smaller than the records, so the writer cannot be this
+        // thread.
         let writer = std::thread::spawn(move || {
             for sequence in 1..=2 {
                 client
