@@ -405,8 +405,12 @@ impl SharedRenderState {
 impl SharedRenderContext {
     /// Create lazily initialized rendering resources shared by embedded panes.
     pub fn new() -> Self {
+        Self::from_context(create_window_render_context())
+    }
+
+    fn from_context(context: RenderContext) -> Self {
         Self(Rc::new(RefCell::new(SharedRenderState {
-            context: create_window_render_context(),
+            context,
             renderers: Vec::new(),
             device_health: Vec::new(),
         })))
@@ -456,7 +460,7 @@ fn window_render_context() -> SharedRenderContext {
         {
             // Vello reuses any compatible adapter's cached device, including a lost device.
             // Old windows retain their context until they recover; new renderers share this one.
-            *slot = None;
+            reset_window_render_context(&mut slot);
         }
         slot.get_or_insert_with(SharedRenderContext::new).clone()
     })
@@ -493,9 +497,23 @@ fn retire_window_render_context(context: &SharedRenderContext) {
     WINDOW_RENDER_CONTEXT.with(|slot| {
         let mut slot = slot.borrow_mut();
         if slot.as_ref().is_some_and(|current| Rc::ptr_eq(&current.0, &context.0)) {
-            *slot = None;
+            reset_window_render_context(&mut slot);
         }
     });
+}
+
+fn reset_window_render_context(slot: &mut Option<SharedRenderContext>) {
+    #[cfg(target_os = "linux")]
+    if let Some(current) = slot {
+        // Retiring one Vulkan instance can invalidate NVIDIA's Wayland dispatch
+        // while another window is still presenting. Replace the device cache on
+        // the same instance, which shutdown releases with the final context.
+        let instance = current.0.borrow().context.instance.clone();
+        *current =
+            SharedRenderContext::from_context(RenderContext { instance, devices: Vec::new() });
+        return;
+    }
+    *slot = None;
 }
 
 impl SceneRenderer {
@@ -667,9 +685,8 @@ impl SceneRenderer {
         size: PhysicalSize<u32>,
         transparent: bool,
     ) -> Result<(), Error> {
-        // Release the surface before asking for another one: a window may only have a single live
-        // surface, and the shared context has to be droppable so the replacement is built on a
-        // fresh device rather than the lost one.
+        // Release the old surface before creating another for this window. Retire the shared
+        // device cache so the replacement can use a fresh device.
         self.surface = None;
         #[cfg(windows)]
         {
@@ -2046,6 +2063,8 @@ mod tests {
         assert!(health.failed());
         let recovered = window_render_context();
         assert!(!Rc::ptr_eq(&old.0, &recovered.0), "a lost cached device must not be reused");
+        #[cfg(target_os = "linux")]
+        assert_eq!(old.0.borrow().context.instance, recovered.0.borrow().context.instance);
         retire_window_render_context(&old);
         let second_window = window_render_context();
         assert!(Rc::ptr_eq(&recovered.0, &second_window.0), "recovery still shares one context");
@@ -2058,6 +2077,11 @@ mod tests {
         let first = window_render_context();
         let second = window_render_context();
         assert!(Rc::ptr_eq(&first.0, &second.0));
+        retire_window_render_context(&first);
+        let replacement = window_render_context();
+        assert!(!Rc::ptr_eq(&first.0, &replacement.0));
+        #[cfg(target_os = "linux")]
+        assert_eq!(first.0.borrow().context.instance, replacement.0.borrow().context.instance);
         shutdown_window_render_context();
     }
 
