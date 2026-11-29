@@ -145,6 +145,11 @@ therefore sees an image path and attaches it, exactly as it would locally. Set
 decodes frames independently of the renderer, uploads visible sources through wgpu, and
 composites them between terminal backgrounds and glyphs.
 
+On a Linux or macOS SSH host, `vvssh` looks for `vvreceive` on the SSH startup `PATH`,
+then in `~/.local/bin` and `~/.cargo/bin`. This also finds user-local installs when
+the login shell adds those directories to `PATH` after SSH starts. Use
+`vvssh --no-receive-drops` to disable the helper for a session.
+
 Programs written for the Kitty graphics protocol work as well: image viewers and file managers
 such as `kitim`, `chafa`, `timg`, `kitten icat` and `yazi` draw still images, and players that
 send one image per frame play video. Images scroll with the text, stay with it when the window is

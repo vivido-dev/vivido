@@ -563,7 +563,21 @@ fn build_posix_ssh_arguments(
         })
         .unwrap_or_default();
     let receiver = if receive_drops {
-        "if command -v vvreceive >/dev/null 2>&1; then _vvreceive_ready=0; trap '_vvreceive_ready=1' USR1; vvreceive --shell-pid $$ --signal-ready </dev/null >/dev/null 2>&1 & _vvreceive_pid=$!; while [ \"$_vvreceive_ready\" -eq 0 ] && kill -0 \"$_vvreceive_pid\" 2>/dev/null; do sleep 0.01; done; trap - USR1; unset _vvreceive_ready _vvreceive_pid; fi; "
+        // SSH starts this wrapper before the login shell adds user-local bins to PATH.
+        concat!(
+            "if command -v vvreceive >/dev/null 2>&1; then _vvreceive_command=vvreceive; ",
+            "else _vvreceive_command=; case \"${HOME-}\" in /*) ",
+            "for _vvreceive_path in \"$HOME/.local/bin/vvreceive\" \"$HOME/.cargo/bin/vvreceive\"; do ",
+            "if [ -f \"$_vvreceive_path\" ] && [ -x \"$_vvreceive_path\" ]; then ",
+            "_vvreceive_command=$_vvreceive_path; break; fi; done;; esac; fi; ",
+            "if [ -n \"$_vvreceive_command\" ]; then ",
+            "_vvreceive_ready=0; trap '_vvreceive_ready=1' USR1; ",
+            "\"$_vvreceive_command\" --shell-pid $$ --signal-ready </dev/null >/dev/null 2>&1 & ",
+            "_vvreceive_pid=$!; while [ \"$_vvreceive_ready\" -eq 0 ] && ",
+            "kill -0 \"$_vvreceive_pid\" 2>/dev/null; do sleep 0.01; done; ",
+            "trap - USR1; unset _vvreceive_ready _vvreceive_pid; fi; ",
+            "unset _vvreceive_command _vvreceive_path; "
+        )
     } else {
         ""
     };
@@ -1230,10 +1244,11 @@ mod tests {
         )
         .unwrap();
         let command = enabled.interactive.last().unwrap().to_string_lossy();
-        assert!(
-            command
-                .contains("vvreceive --shell-pid $$ --signal-ready </dev/null >/dev/null 2>&1 &")
-        );
+        assert!(command.contains(
+            "\"$_vvreceive_command\" --shell-pid $$ --signal-ready </dev/null >/dev/null 2>&1 &"
+        ));
+        assert!(command.contains("command -v vvreceive"));
+        assert!(command.contains("\"$HOME/.local/bin/vvreceive\" \"$HOME/.cargo/bin/vvreceive\""));
         assert!(command.contains("trap '\\''_vvreceive_ready=1'\\'' USR1"));
         assert!(command.contains("exec \"$SHELL\" -l"));
 
