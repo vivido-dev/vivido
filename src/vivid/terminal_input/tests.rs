@@ -114,6 +114,20 @@ fn key(phase: KeyPhase) -> TerminalGesture {
     )
 }
 
+fn ctrl_shift_q(phase: KeyPhase) -> TerminalGesture {
+    TerminalGesture::key(
+        Key {
+            usage: 0x14,
+            logical: "Q".into(),
+            location: KeyLocation::Standard,
+            modifiers: 0b11, // Shift and Control.
+            phase,
+        },
+        None,
+        vec![0x11],
+    )
+}
+
 fn send(stream: &mut UnixStream, byte: u8) {
     stream.write_all(&[byte]).unwrap();
 }
@@ -281,20 +295,27 @@ fn p04_local_client_subprocess() {
 
     send(&mut rendezvous, b'T');
     let mut delivered = 0;
-    while delivered < 6 {
+    while delivered < 8 {
         let record = typed(&mut lane, &session);
         match receiver.receive(scope, record, clock::now()).unwrap() {
             Accepted::Progress => {},
             Accepted::Deliver { item, receipt } => {
                 match (delivered, item) {
-                    (0 | 1 | 2 | 5, Delivery::Key(key)) => {
+                    (0 | 1 | 2 | 7, Delivery::Key(key)) => {
                         assert_eq!(key.logical, "F12");
                         let expected =
                             [KeyPhase::Press, KeyPhase::Repeat, KeyPhase::Release, KeyPhase::Press];
                         assert_eq!(key.phase, expected[delivered.min(3)]);
                     },
-                    (3, Delivery::Text { text, .. }) => assert_eq!(text, "é"),
-                    (4, Delivery::Paste(text)) => {
+                    (3 | 4, Delivery::Key(key)) => {
+                        assert_eq!(key.usage, 0x14);
+                        assert_eq!(key.logical, "Q");
+                        assert_eq!(key.location, KeyLocation::Standard);
+                        assert_eq!(key.modifiers, 0b11);
+                        assert_eq!(key.phase, [KeyPhase::Press, KeyPhase::Release][delivered - 3]);
+                    },
+                    (5, Delivery::Text { text, .. }) => assert_eq!(text, "é"),
+                    (6, Delivery::Paste(text)) => {
                         assert_eq!(text, format!("{}\né", "x".repeat(1023)))
                     },
                     _ => panic!("typed event out of order"),
@@ -441,6 +462,8 @@ fn run_live_terminal_input(program: std::path::PathBuf) {
     expect(&mut rendezvous, b'T');
     worker.gesture(key(KeyPhase::Repeat));
     worker.gesture(key(KeyPhase::Release));
+    worker.gesture(ctrl_shift_q(KeyPhase::Press));
+    worker.gesture(ctrl_shift_q(KeyPhase::Release));
     worker.gesture(TerminalGesture::text("é".into(), b"unexpected legacy".to_vec()));
     worker.gesture(TerminalGesture::paste(
         format!("{}\r\né", "x".repeat(1023)),
@@ -569,6 +592,8 @@ fn p04_remote_vvssh_terminal_input() {
     worker.gesture(key(KeyPhase::Press));
     worker.gesture(key(KeyPhase::Repeat));
     worker.gesture(key(KeyPhase::Release));
+    worker.gesture(ctrl_shift_q(KeyPhase::Press));
+    worker.gesture(ctrl_shift_q(KeyPhase::Release));
     worker.gesture(TerminalGesture::text("é".into(), b"unexpected legacy".to_vec()));
     worker.gesture(TerminalGesture::paste(
         format!("{}\r\né", "x".repeat(1023)),

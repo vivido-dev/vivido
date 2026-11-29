@@ -17,7 +17,8 @@ use vivid_protocol::identity::{PresenterInstanceId, SessionIdentity};
 use vivid_protocol::messages::{self, LANE_ACCEPTED, LANE_OPEN, LaneClass, LaneOpen};
 use vivid_protocol::revision::{ChannelGeneration, InputEpoch};
 use vivid_protocol::terminal_input::{
-    self, Accepted, Binding, Delivery, EndReason, KeyPhase, Lane, Operation, Receiver, Sender,
+    self, Accepted, Binding, Delivery, EndReason, KeyLocation, KeyPhase, Lane, Operation, Receiver,
+    Sender,
 };
 use vivid_protocol::wire::{Connection, ConnectionKind, RecordHeader};
 use vivid_sdk::{
@@ -279,19 +280,26 @@ fn ssh_terminal_input_claimant() {
         report("MEASURING");
     }
     let mut count = 0;
-    while count < 6 {
+    while count < 8 {
         match receiver.receive(scope, renewals.receive(&mut lane, &session), now()).unwrap() {
             Accepted::Progress => {},
             Accepted::Deliver { item, receipt } => {
                 match (count, item) {
-                    (0 | 1 | 2 | 5, Delivery::Key(key)) => {
+                    (0 | 1 | 2 | 7, Delivery::Key(key)) => {
                         assert_eq!(key.logical, "F12");
                         let phases =
                             [KeyPhase::Press, KeyPhase::Repeat, KeyPhase::Release, KeyPhase::Press];
                         assert_eq!(key.phase, phases[count.min(3)]);
                     },
-                    (3, Delivery::Text { text, .. }) => assert_eq!(text, "é"),
-                    (4, Delivery::Paste(text)) => {
+                    (3 | 4, Delivery::Key(key)) => {
+                        assert_eq!(key.usage, 0x14);
+                        assert_eq!(key.logical, "Q");
+                        assert_eq!(key.location, KeyLocation::Standard);
+                        assert_eq!(key.modifiers, 0b11);
+                        assert_eq!(key.phase, [KeyPhase::Press, KeyPhase::Release][count - 3]);
+                    },
+                    (5, Delivery::Text { text, .. }) => assert_eq!(text, "é"),
+                    (6, Delivery::Paste(text)) => {
                         assert_eq!(text, format!("{}\né", "x".repeat(1023)))
                     },
                     _ => panic!("unexpected application delivery"),
