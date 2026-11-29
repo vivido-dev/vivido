@@ -19,6 +19,9 @@ mod mesh;
 #[cfg(target_os = "macos")]
 #[path = "vvssh/terminal_input.rs"]
 mod terminal_input;
+#[cfg(windows)]
+#[path = "vvssh/terminal_input_windows.rs"]
+mod terminal_input;
 
 use askpass::CredentialBroker;
 
@@ -189,7 +192,7 @@ fn run() -> Result<u8, String> {
     let credential_broker = CredentialBroker::new(std::process::id(), nonce)
         .map_err(|error| format!("could not initialize SSH credential broker: {error}"))?;
     let remote_platform = detect_remote_platform(&credential_broker, &ssh, &invocation.connection)?;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     let input_relay = if typed_input && !keyboard && remote_platform == RemotePlatform::Posix {
         if let Some(socket) = terminal_input::local_endpoint() {
             let helper = env::var("VVSSH_REMOTE_INPUT_HELPER").unwrap_or_else(|_| "vvssh".into());
@@ -206,8 +209,16 @@ fn run() -> Result<u8, String> {
                 &probe,
             )? == Some(25)
             {
-                invocation.input_helper = Some(helper);
-                Some(socket)
+                #[cfg(windows)]
+                let relay = terminal_input::admit(&socket).map_err(|error| {
+                    format!("Windows SSH input relay handshake failed: {error}")
+                })?;
+                #[cfg(target_os = "macos")]
+                let relay = Some(socket);
+                if relay.is_some() {
+                    invocation.input_helper = Some(helper);
+                }
+                relay
             } else {
                 None
             }
@@ -217,7 +228,7 @@ fn run() -> Result<u8, String> {
     } else {
         None
     };
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     let _ = typed_input;
     if microphone {
         if remote_platform == RemotePlatform::Windows {
@@ -315,7 +326,12 @@ fn run() -> Result<u8, String> {
         Some(socket) => terminal_input::run(&mut command, &socket),
         None => command.status(),
     };
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    let status = match input_relay {
+        Some(relay) => terminal_input::run(&mut command, relay),
+        None => command.status(),
+    };
+    #[cfg(not(any(target_os = "macos", windows)))]
     let status = command.status();
     let status = match status {
         Ok(status) => status,

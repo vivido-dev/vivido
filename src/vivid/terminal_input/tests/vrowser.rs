@@ -2,12 +2,152 @@
 
 use std::cell::Cell;
 use std::io::{BufRead, BufReader};
+#[cfg(target_os = "macos")]
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
 
 use percent_encoding::percent_decode_str;
 
 use super::*;
+
+#[cfg(windows)]
+use crate::terminal::event::WindowSize;
+#[cfg(windows)]
+use crate::terminal::event_loop::{EventLoop, EventLoopSender, Msg, State, TerminalGesture};
+#[cfg(windows)]
+use crate::terminal::sync::FairMutex;
+#[cfg(windows)]
+use crate::terminal::term::{Config, test::TermSize};
+#[cfg(windows)]
+use crate::terminal::tty::{self, Options, Pty, Shell};
+#[cfg(windows)]
+use std::io::{Read, Write};
+#[cfg(windows)]
+use vivid_protocol::terminal_input::{Key, KeyLocation, KeyPhase};
+
+#[cfg(windows)]
+const LIMIT: Duration = Duration::from_secs(4);
+
+#[cfg(windows)]
+#[derive(Clone)]
+struct Events(Arc<Mutex<Option<EventLoopSender>>>);
+
+#[cfg(windows)]
+impl EventListener for Events {
+    fn send_event(&self, event: crate::terminal::event::Event) {
+        if let crate::terminal::event::Event::PtyWrite(text) = event
+            && let Some(worker) = self.0.lock().unwrap().as_ref()
+        {
+            let _ = worker.send(Msg::TerminalReply(text.into_bytes().into()));
+        }
+    }
+}
+
+#[cfg(windows)]
+struct Worker {
+    sender: EventLoopSender,
+    transcript: Arc<Mutex<crate::automation::Transcript>>,
+    thread: Option<JoinHandle<(EventLoop<Pty, Events>, State)>>,
+}
+
+#[cfg(windows)]
+impl Worker {
+    fn with_output_drain(pty: Pty, drain_on_exit: bool) -> Self {
+        let events = Events(Arc::new(Mutex::new(None)));
+        let terminal = Arc::new(FairMutex::new(Term::new(
+            Config::default(),
+            &TermSize::new(80, 24),
+            events.clone(),
+        )));
+        let transcript = Arc::new(Mutex::new(crate::automation::Transcript::default()));
+        let worker =
+            EventLoop::new(terminal, events.clone(), pty, drain_on_exit, false, transcript.clone())
+                .unwrap();
+        let sender = worker.channel();
+        *events.0.lock().unwrap() = Some(sender.clone());
+        Self { sender, transcript, thread: Some(worker.spawn()) }
+    }
+
+    fn gesture(&self, gesture: TerminalGesture) {
+        self.sender.send(Msg::TerminalGesture(gesture)).unwrap();
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.sender.send(Msg::Shutdown);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn p05_windows_relay_denied_after_conpty_consumes_input() {
+    use crate::terminal::event_loop::input_relay::PIPE_ENV;
+    let directory = tempfile::tempdir().unwrap();
+    let result = directory.path().join("result");
+    let geometry = DisplayGeometry {
+        viewport_width: 640,
+        viewport_height: 384,
+        columns: 80,
+        rows: 24,
+        cell_width: 8,
+        cell_height: 16,
+    };
+    let size = WindowSize { num_lines: 24, num_cols: 80, cell_width: 8, cell_height: 16 };
+    let mut service = VividService::start_with_wake(geometry, Arc::new(|_| {})).unwrap();
+    let endpoint = service.prepare_ssh_input(size).unwrap().to_owned();
+    let options = Options {
+        shell: Some(Shell::new(
+            std::env::current_exe().unwrap().into_os_string().into_string().unwrap(),
+            vec!["--exact".into(), "vivid::windows_p05::p05_windows_legacy_child".into()],
+        )),
+        env: std::collections::HashMap::from([
+            (PIPE_ENV.into(), endpoint.to_string_lossy().into_owned()),
+            ("VIVIDO_P05_TEST_LEGACY_RESULT".into(), result.to_string_lossy().into_owned()),
+        ]),
+        escape_args: true,
+        ..Options::default()
+    };
+    let pty = tty::new(&options, size, 1).unwrap();
+    let worker = Worker::with_output_drain(pty, true);
+    service.attach_terminal_input(worker.sender.clone()).unwrap();
+    worker.gesture(TerminalGesture::text("legacy".into(), b"legacy\r".to_vec()));
+    let deadline = Instant::now() + LIMIT;
+    loop {
+        if let Ok(answer) = std::fs::read(&result) {
+            assert_eq!(answer, b"legacy read; relay denied");
+            break;
+        }
+        assert!(Instant::now() < deadline, "legacy child did not record a refused cutover");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn p05_windows_legacy_child() {
+    use crate::terminal::event_loop::input_relay::PIPE_ENV;
+    let Some(result) = std::env::var_os("VIVIDO_P05_TEST_LEGACY_RESULT") else { return };
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap();
+    assert_eq!(line.trim_end_matches(['\r', '\n']), "legacy");
+    let endpoint = std::env::var_os(PIPE_ENV).unwrap();
+    assert_eq!(windows_pipe_admission(std::path::Path::new(&endpoint)), [0]);
+    std::fs::write(result, b"legacy read; relay denied").unwrap();
+}
+
+#[cfg(windows)]
+fn windows_pipe_admission(path: &std::path::Path) -> [u8; 1] {
+    let mut stream = vivid_sdk::local_control::LocalStream::connect(path).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut result = [0];
+    stream.read_exact(&mut result).unwrap();
+    result
+}
 
 const PAGE: &str = r#"<!doctype html>
 <meta charset="utf-8">
@@ -205,6 +345,7 @@ fn remote_command(script: &str) -> Command {
     command.args(ssh_options()).args([
         "-o",
         "ConnectTimeout=5",
+        "-n",
         "-T",
         &env("VIVIDO_P04_SSH_HOST"),
         script,
@@ -212,8 +353,47 @@ fn remote_command(script: &str) -> Command {
     command
 }
 
+#[cfg(target_os = "macos")]
+fn fixture_output(mut command: Command) -> std::process::Output {
+    command.output().unwrap()
+}
+
+#[cfg(windows)]
+fn fixture_output(mut command: Command) -> std::process::Output {
+    use std::io::{Seek, SeekFrom};
+    // Windows OpenSSH can wait indefinitely on a captured stdout pipe even after
+    // the remote command exits. Log small fixture responses to regular files.
+    let mut stdout = tempfile::tempfile().unwrap();
+    let mut stderr = tempfile::tempfile().unwrap();
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(stdout.try_clone().unwrap())
+        .stderr(stderr.try_clone().unwrap())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("Windows fixture SSH command timed out");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let read = |file: &mut std::fs::File| {
+        file.seek(SeekFrom::Start(0)).unwrap();
+        let mut bytes = Vec::new();
+        file.take(64 * 1024).read_to_end(&mut bytes).unwrap();
+        bytes
+    };
+    std::process::Output { status, stdout: read(&mut stdout), stderr: read(&mut stderr) }
+}
+
 fn read_remote_fixture_file(path: &str) -> Option<Vec<u8>> {
-    let output = remote_command(&format!("cat {} 2>/dev/null", shell_word(path))).output().unwrap();
+    let output = fixture_output(remote_command(&format!("cat {} 2>/dev/null", shell_word(path))));
     output.status.success().then_some(output.stdout)
 }
 
@@ -231,7 +411,9 @@ fn wait_for_remote_fixture_file(path: &str) -> Vec<u8> {
 struct HttpForward(Child);
 
 impl HttpForward {
-    fn start(port: u16) -> Self {
+    #[cfg(target_os = "macos")]
+    fn start(page: &Page) -> Self {
+        let port = page.port();
         // Keep the page and its telemetry on loopback at each end. An independent SSH connection
         // prevents vvssh's separate Vivid transports from trying to bind the same forwarded port.
         let child = Command::new("ssh")
@@ -239,7 +421,7 @@ impl HttpForward {
             .args(["-o", "ConnectTimeout=5", "-o", "ExitOnForwardFailure=yes", "-T", "-R"])
             .arg(format!("127.0.0.1:{port}:127.0.0.1:{port}"))
             .arg(env("VIVIDO_P04_SSH_HOST"))
-            .args(["printf 'ready\\n';", "cat"])
+            .arg("echo ready; exec cat")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -255,6 +437,52 @@ impl HttpForward {
         assert_eq!(ready.recv_timeout(Duration::from_secs(8)), Ok(true));
         forward
     }
+
+    #[cfg(windows)]
+    fn start(page: &Page) -> Self {
+        let port = page.port();
+        let child = Command::new("ssh")
+            .args(ssh_options())
+            .args([
+                "-o",
+                "ConnectTimeout=5",
+                "-o",
+                "ExitOnForwardFailure=yes",
+                "-n",
+                "-N",
+                "-T",
+                "-R",
+            ])
+            .arg(format!("127.0.0.1:{port}:127.0.0.1:{port}"))
+            .arg(env("VIVIDO_P04_SSH_HOST"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut forward = Self(child);
+        let probe = format!(
+            "python3 -c {} {port}",
+            shell_word(
+                "import socket, sys; s = socket.create_connection(('127.0.0.1', int(sys.argv[1])), 0.5); s.sendall(b'ready')",
+            ),
+        );
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            assert!(forward.0.try_wait().unwrap().is_none(), "SSH reverse forward exited");
+            let output = fixture_output(remote_command(&probe));
+            if output.status.success()
+                && let Ok((mut stream, _)) = page.listener.accept()
+            {
+                stream.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+                let mut ready = [0; 5];
+                stream.read_exact(&mut ready).unwrap();
+                assert_eq!(&ready, b"ready");
+                return forward;
+            }
+            assert!(Instant::now() < deadline, "Windows SSH reverse forward did not carry data");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
 }
 
 impl Drop for HttpForward {
@@ -264,12 +492,14 @@ impl Drop for HttpForward {
     }
 }
 
+#[cfg(target_os = "macos")]
 struct InputRoute {
     typed_pty: bool,
     browser_opt_in: bool,
 }
 
 #[test]
+#[cfg(target_os = "macos")]
 fn p04_vrowser_native_keyboard() {
     let Ok(browser) = std::env::var("VIVIDO_P04_VROWSER") else { return };
     let ssh = std::env::var_os("VIVIDO_P04_VROWSER_SSH").is_some();
@@ -280,7 +510,7 @@ fn p04_vrowser_native_keyboard() {
         && (typed_pty || ssh || std::env::var_os("VIVIDO_P04_VROWSER_FLAG").is_some());
     let route = InputRoute { typed_pty, browser_opt_in };
     let page = Page::new();
-    let _forward = ssh.then(|| HttpForward::start(page.port()));
+    let _forward = ssh.then(|| HttpForward::start(&page));
     let profile = tempfile::tempdir().unwrap();
     let geometry = DisplayGeometry {
         viewport_width: 640,
@@ -330,6 +560,7 @@ fn p04_vrowser_native_keyboard() {
     drop(profile);
 }
 
+#[cfg(target_os = "macos")]
 fn run_browser(
     service: &mut VividService,
     page: &Page,
@@ -426,25 +657,34 @@ fn p05_vvmux_native_keyboard() {
     ) else {
         return;
     };
-    let temporary = tempfile::Builder::new().prefix("vt5-").tempdir_in("/tmp").unwrap();
     let remote_root = std::env::var("VIVIDO_P05_SSH_ROOT").ok();
     let ssh = remote_root.is_some();
+    #[cfg(windows)]
+    if !ssh {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    let temporary = tempfile::Builder::new().prefix("vt5-").tempdir_in("/tmp").unwrap();
+    #[cfg(windows)]
+    let temporary = tempfile::Builder::new().prefix("vt5-").tempdir().unwrap();
     let local_root = temporary.path().canonicalize().unwrap();
     let root = remote_root.as_deref().unwrap_or_else(|| local_root.to_str().unwrap());
     let config = format!("{root}/config.toml");
     let opt_in = std::env::var_os("VIVIDO_P05_LEGACY").is_none();
+    let mux_modes = std::env::var_os("VIVIDO_P05_MUX_MODES").is_some();
     let bulk_client = std::env::var("VIVIDO_P05_BULK_CLIENT").ok();
+    let peer = std::env::var("VIVIDO_P05_PEER_ROOT").ok();
+    let text = std::env::var("VIVIDO_P05_COMMIT_TEXT").unwrap_or_else(|_| "é漢🙂".into());
     assert!(bulk_client.is_none() || (ssh && opt_in), "bulk load requires opted-in SSH");
+    assert!(peer.is_none() || (ssh && opt_in), "paired owners require opted-in SSH");
     let typed_setting = if opt_in { "typed_input = true\n" } else { "" };
     let configuration = format!("[general]\n{typed_setting}[plugins]\nenabled = false\n");
     let command_path = if ssh {
-        let output = remote_command(&format!(
+        let output = fixture_output(remote_command(&format!(
             "umask 077; printf %s {} > {}",
             shell_word(&configuration),
             shell_word(&config),
-        ))
-        .output()
-        .unwrap();
+        )));
         assert!(output.status.success(), "could not write the remote mux configuration");
         format!("{helper}:/usr/local/bin:/usr/bin:/bin")
     } else {
@@ -478,7 +718,15 @@ fn p05_vvmux_native_keyboard() {
     let mux_command = |args: &[&str]| {
         if ssh {
             let words: Vec<_> = remote_args(args).iter().map(|word| shell_word(word)).collect();
-            remote_command(&format!("exec {}", words.join(" ")))
+            let mut script = format!("exec {}", words.join(" "));
+            if args.first() == Some(&"new") {
+                // Detached startup must not retain an administrative SSH output stream.
+                script.push_str(&format!(" >{} 2>&1", shell_word(&format!("{root}/startup.log"))));
+            }
+            if args.get(3) == Some(&"run") {
+                script.push_str(&format!(" >{} 2>&1", shell_word(&format!("{root}/run.log"))));
+            }
+            remote_command(&script)
         } else {
             let mut command = Command::new(&mux);
             command.arg("--config").arg(&config).args(args).envs(mux_env.clone());
@@ -486,7 +734,20 @@ fn p05_vvmux_native_keyboard() {
         }
     };
     let run = |args: &[&str]| {
-        let output = mux_command(args).output().unwrap();
+        let output = fixture_output(mux_command(args));
+        if !output.status.success() && ssh && args.first() == Some(&"new") {
+            let log = read_remote_fixture_file(&format!("{root}/startup.log")).unwrap_or_default();
+            panic!("remote mux startup failed: {}", String::from_utf8_lossy(&log));
+        }
+        if ssh && args.get(3) == Some(&"run") {
+            let log = read_remote_fixture_file(&format!("{root}/run.log")).unwrap_or_default();
+            assert!(
+                output.status.success(),
+                "remote mux run failed: {}",
+                String::from_utf8_lossy(&log)
+            );
+            return log;
+        }
         assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
         output.stdout
     };
@@ -501,7 +762,7 @@ fn p05_vvmux_native_keyboard() {
     stop.stdout(Stdio::null()).stderr(Stdio::null());
     let _stop = StopMux(stop);
     let page = Page::new();
-    let _forward = ssh.then(|| HttpForward::start(page.port()));
+    let _forward = ssh.then(|| HttpForward::start(&page));
     let browser_launcher = if ssh {
         std::env::var("VIVIDO_P04_VROWSER_APPARMOR_PROFILE")
             .ok()
@@ -515,7 +776,11 @@ fn p05_vvmux_native_keyboard() {
         shell_word(&browser),
         page.port()
     );
-    let opened = run(&["msg", "-t", "p05", "run", &browser_command]);
+    let mut open = vec!["msg", "-t", "p05", "run", &browser_command];
+    if mux_modes {
+        open.extend(["--placement", "float"]);
+    }
+    let opened = run(&open);
     let opened: serde_json::Value = serde_json::from_slice(&opened).unwrap();
     let pane = opened
         .get("pane_id")
@@ -523,69 +788,118 @@ fn p05_vvmux_native_keyboard() {
         .or_else(|| opened.pointer("/result/pane_id").and_then(serde_json::Value::as_u64))
         .unwrap_or_else(|| panic!("missing opened pane: {opened}"))
         .to_string();
+    let synchronize_owners = |phase: &str| {
+        let Some(peer) = &peer else { return };
+        assert_eq!(pane, "2", "both owners must reuse browser pane ID 2");
+        let marker = shell_word(&format!("{root}/{phase}"));
+        let temporary = shell_word(&format!("{root}/{phase}.tmp"));
+        let publish = fixture_output(remote_command(&format!(
+            "printf %s {} > {temporary} && mv {temporary} {marker}",
+            shell_word(&text),
+        )));
+        assert!(publish.status.success(), "could not publish the owner checkpoint");
+        let other_text = wait_for_remote_fixture_file(&format!("{peer}/{phase}"));
+        assert_ne!(other_text, text.as_bytes(), "paired owners must use distinct typed text");
+    };
     // Connect while the session is detached, so attachment must announce the resized target to
     // the existing inner lane before it can bind.
     let ready = page.next_event(Instant::now() + Duration::from_secs(20));
     assert_eq!(ready, Some(serde_json::json!(["ready"])), "nested Vrowser did not start");
 
-    let geometry = DisplayGeometry {
-        viewport_width: 640,
-        viewport_height: 384,
-        columns: 80,
-        rows: 24,
-        cell_width: 8,
-        cell_height: 16,
-    };
-    let mut service = VividService::start_with_wake(geometry, Arc::new(|_| {})).unwrap();
-    let input_endpoint = service.prepare_terminal_input().unwrap().to_owned();
-    let mut child_env = std::collections::HashMap::from([
-        ("VIVID_ENDPOINT_CONTROL".into(), service.control_endpoint().to_owned()),
-        ("VIVID_ROOT_SECRET".into(), service.root_secret().to_owned()),
-        (INPUT_ENDPOINT.into(), input_endpoint),
-    ]);
-    let attach = ["attach", "-t", "p05"];
-    let shell = if ssh {
-        let mode = std::env::var("VIVIDO_P04_SSH_MEDIA_MODE").unwrap_or_else(|_| "separate".into());
-        let mut args = vec![
-            format!("--{mode}-media-transport"),
-            "--terminal-input".into(),
-            "--no-agent-mesh".into(),
-            "--no-receive-drops".into(),
-        ];
-        args.extend(ssh_options());
-        args.push(env("VIVIDO_P04_SSH_HOST"));
-        if let Some(client) = &bulk_client {
-            // The shell execs the mux as the helper's foreground child. Its bulk producer
-            // runs independently on the same SSH media transports.
-            let script = format!(
-                "env -u VIVIDO_TERMINAL_INPUT_ENDPOINT -u VIVIDO_TERMINAL_INPUT_ROOT_SECRET \
+    let start_attachment = |direct_pane: Option<&str>, start_bulk| {
+        let mut attach = vec!["attach", "-t", "p05"];
+        if let Some(pane_id) = direct_pane {
+            attach.extend(["--pane-id", pane_id]);
+        }
+        let shell = if ssh {
+            let mode =
+                std::env::var("VIVIDO_P04_SSH_MEDIA_MODE").unwrap_or_else(|_| "separate".into());
+            let mut args = vec![
+                format!("--{mode}-media-transport"),
+                "--terminal-input".into(),
+                "--no-agent-mesh".into(),
+                "--no-receive-drops".into(),
+            ];
+            args.extend(ssh_options());
+            args.push(env("VIVIDO_P04_SSH_HOST"));
+            if let Some(client) = bulk_client.as_ref().filter(|_| start_bulk) {
+                // The shell execs the mux as the helper's foreground child. Its bulk producer
+                // runs independently on the same SSH media transports.
+                let script = format!(
+                    "env -u VIVIDO_TERMINAL_INPUT_ENDPOINT -u VIVIDO_TERMINAL_INPUT_ROOT_SECRET \
                  VIVIDO_P05_BULK_ROOT={} VIVIDO_P04_SSH_MEDIA_MODE={} {} \
                  --exact p05_bulk_pressure_during_nested_terminal_input >{} 2>&1 & exec \"$@\"",
-                shell_word(root),
-                shell_word(&mode),
-                shell_word(client),
-                shell_word(&format!("{root}/bulk.log")),
-            );
-            args.extend(["sh".into(), "-c".into(), script, "sh".into()]);
+                    shell_word(root),
+                    shell_word(&mode),
+                    shell_word(client),
+                    shell_word(&format!("{root}/bulk.log")),
+                );
+                args.extend(["sh".into(), "-c".into(), script, "sh".into()]);
+            }
+            args.extend(remote_args(&attach));
+            Shell::new(env("VIVIDO_P04_SSH_LOCAL"), args)
+        } else {
+            let mut args = vec!["--config".into(), config.clone()];
+            args.extend(attach.into_iter().map(str::to_owned));
+            Shell::new(mux.clone(), args)
+        };
+        let geometry = DisplayGeometry {
+            viewport_width: 640,
+            viewport_height: 384,
+            columns: 80,
+            rows: 24,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let mut service = VividService::start_with_wake(geometry, Arc::new(|_| {})).unwrap();
+        let size = WindowSize { num_lines: 24, num_cols: 80, cell_width: 8, cell_height: 16 };
+        #[cfg(target_os = "macos")]
+        let input_endpoint = service.prepare_terminal_input().unwrap().to_owned();
+        let mut child_env = std::collections::HashMap::from([
+            ("VIVID_ENDPOINT_CONTROL".into(), service.control_endpoint().to_owned()),
+            ("VIVID_ROOT_SECRET".into(), service.root_secret().to_owned()),
+        ]);
+        #[cfg(target_os = "macos")]
+        child_env.insert(INPUT_ENDPOINT.into(), input_endpoint);
+        #[cfg(windows)]
+        let windows_endpoint = {
+            use crate::terminal::event_loop::input_relay::{PIPE_ENV, PIPE_SERVER_PID_ENV};
+            let endpoint = service.prepare_ssh_input(size).unwrap().to_owned();
+            child_env.insert(PIPE_ENV.into(), endpoint.to_string_lossy().into_owned());
+            child_env.insert(PIPE_SERVER_PID_ENV.into(), std::process::id().to_string());
+            endpoint
+        };
+        if ssh {
+            child_env.insert("VVSSH_REMOTE_INPUT_HELPER".into(), env("VIVIDO_P04_SSH_HELPER"));
+        } else {
+            child_env.extend(mux_env.iter().map(|(key, value)| ((*key).to_owned(), value.clone())));
         }
-        args.extend(remote_args(&attach));
-        child_env.insert("VVSSH_REMOTE_INPUT_HELPER".into(), env("VIVIDO_P04_SSH_HELPER"));
-        Shell::new(env("VIVIDO_P04_SSH_LOCAL"), args)
-    } else {
-        child_env.extend(mux_env.iter().map(|(key, value)| ((*key).to_owned(), value.clone())));
-        let mut args = vec!["--config".into(), config.clone()];
-        args.extend(attach.map(str::to_owned));
-        Shell::new(mux.clone(), args)
+        let pty = tty::new(
+            &Options {
+                shell: Some(shell.clone()),
+                env: child_env,
+                #[cfg(target_os = "macos")]
+                observe_input: true,
+                #[cfg(windows)]
+                escape_args: true,
+                ..Options::default()
+            },
+            size,
+            1,
+        )
+        .unwrap();
+        let worker = Worker::with_output_drain(pty, true);
+        service.set_desktop_input_focus(true);
+        service.attach_terminal_input(worker.sender.clone()).unwrap();
+        #[cfg(windows)]
+        assert_eq!(
+            windows_pipe_admission(&windows_endpoint),
+            [0],
+            "an unrelated same-user process was admitted to the vvssh relay"
+        );
+        (service, worker)
     };
-    let pty = tty::new(
-        &Options { shell: Some(shell), env: child_env, observe_input: true, ..Options::default() },
-        WindowSize { num_lines: 24, num_cols: 80, cell_width: 8, cell_height: 16 },
-        1,
-    )
-    .unwrap();
-    let worker = Worker::with_output_drain(pty, true);
-    service.set_desktop_input_focus(true);
-    service.attach_terminal_input(worker.sender.clone()).unwrap();
+    let (service, worker) = start_attachment(None, true);
     if bulk_client.is_some() {
         assert_eq!(wait_for_remote_fixture_file(&format!("{root}/bulk-ready")), b"ready");
     }
@@ -602,32 +916,40 @@ fn p05_vvmux_native_keyboard() {
         return;
     }
 
-    let deadline = Instant::now() + Duration::from_secs(8);
-    'activate: loop {
-        worker.gesture(key(0x3f, "F6", KeyPhase::Press, None, b""));
-        worker.gesture(key(0x3f, "F6", KeyPhase::Release, None, b""));
-        let probe = Instant::now() + Duration::from_millis(180);
-        while let Some(event) = page.next_event(probe) {
-            if event == serde_json::json!(["keydown", "F6", "F6", false, null, ""]) {
-                page.expect(serde_json::json!(["keyup", "F6", "F6", false, null, ""]));
-                break 'activate;
+    let expect_typed_f6 = |worker: &Worker, content: &str, timeout: Duration, failure: &str| {
+        let deadline = Instant::now() + timeout;
+        'activate: loop {
+            worker.gesture(key(0x3f, "F6", KeyPhase::Press, None, b""));
+            worker.gesture(key(0x3f, "F6", KeyPhase::Release, None, b""));
+            let probe = Instant::now() + Duration::from_millis(180);
+            while let Some(event) = page.next_event(probe) {
+                if event == serde_json::json!(["keydown", "F6", "F6", false, null, content]) {
+                    page.expect(serde_json::json!(["keyup", "F6", "F6", false, null, content]));
+                    break 'activate;
+                }
+                assert!(
+                    matches!(event[0].as_str(), Some("keydown" | "keyup"))
+                        && event[1] == "Unidentified",
+                    "unexpected event while awaiting the typed grant: {event}"
+                );
             }
-            assert!(
-                matches!(event[0].as_str(), Some("keydown" | "keyup"))
-                    && event[1] == "Unidentified",
-                "unexpected event while awaiting the typed grant: {event}"
-            );
+            if Instant::now() >= deadline {
+                let transcript =
+                    worker.transcript.lock().unwrap().snapshot(None, 8192).unwrap().data;
+                panic!("{failure}\n{}", String::from_utf8_lossy(&transcript),);
+            }
         }
-        assert!(Instant::now() < deadline, "nested F6 did not reach the browser as a typed key");
-    }
-    page.finish_f6_probes("");
-    worker.gesture(TerminalGesture::text("é漢🙂".into(), b"WRONG-OUTER-ROUTE".to_vec()));
-    page.expect(serde_json::json!(["input", null, null, null, "é漢🙂", "é漢🙂"]));
+        page.finish_f6_probes(content);
+    };
+    expect_typed_f6(&worker, "", Duration::from_secs(8), "nested F6 did not reach Vrowser");
+    synchronize_owners("owner-active");
+    worker.gesture(TerminalGesture::text(text.clone(), b"WRONG-OUTER-ROUTE".to_vec()));
+    page.expect(serde_json::json!(["input", null, null, null, text, text]));
     worker.gesture(plain_key(0x07, "d", KeyPhase::Press));
-    page.expect(serde_json::json!(["keydown", "d", "KeyD", false, null, "é漢🙂"]));
+    page.expect(serde_json::json!(["keydown", "d", "KeyD", false, null, text]));
 
     run(&["msg", "-t", "p05", "focus", "--pane-id", "1"]);
-    page.expect(serde_json::json!(["keyup", "d", "KeyD", false, null, "é漢🙂"]));
+    page.expect(serde_json::json!(["keyup", "d", "KeyD", false, null, text]));
     let mark = format!("{root}/legacy");
     let bytes = format!("printf 'legacy' > {}\n", shell_word(&mark));
     let read_mark =
@@ -645,17 +967,90 @@ fn p05_vvmux_native_keyboard() {
     }
     assert!(page.next_event(Instant::now() + Duration::from_millis(150)).is_none());
     run(&["msg", "-t", "p05", "focus", "--pane-id", &pane]);
-    let deadline = Instant::now() + LIMIT;
-    loop {
-        worker.gesture(key(0x3f, "F6", KeyPhase::Press, None, b""));
-        worker.gesture(key(0x3f, "F6", KeyPhase::Release, None, b""));
-        if let Some(event) = page.next_event(Instant::now() + Duration::from_millis(180)) {
-            assert_eq!(event, serde_json::json!(["keydown", "F6", "F6", false, null, "é漢🙂"]));
-            break;
+    expect_typed_f6(&worker, &text, LIMIT, "refocused pane did not get a fresh route");
+    synchronize_owners("owner-recovered");
+
+    if mux_modes {
+        let hold = || {
+            worker.gesture(plain_key(0x08, "e", KeyPhase::Press));
+            page.expect(serde_json::json!(["keydown", "e", "KeyE", false, null, text]));
+        };
+        let expect_release = || {
+            page.expect(serde_json::json!(["keyup", "e", "KeyE", false, null, text]));
+            assert!(page.next_event(Instant::now() + Duration::from_millis(150)).is_none());
+        };
+
+        hold();
+        run(&["msg", "-t", "p05", "sync-input", "--on", "--pane-id", &pane]);
+        expect_release();
+        run(&["msg", "-t", "p05", "sync-input", "--off", "--pane-id", &pane]);
+        expect_typed_f6(&worker, &text, LIMIT, "sync-input left the typed route inactive");
+
+        hold();
+        for phase in [KeyPhase::Press, KeyPhase::Release] {
+            worker.gesture(TerminalGesture::key(
+                Key {
+                    usage: 0x05,
+                    logical: "b".into(),
+                    location: KeyLocation::Standard,
+                    modifiers: 2,
+                    phase,
+                },
+                None,
+                Vec::new(),
+            ));
         }
-        assert!(Instant::now() < deadline, "refocused pane did not get a fresh route");
+        worker.gesture(key(0x2f, "[", KeyPhase::Press, None, b""));
+        expect_release();
+        worker.gesture(TerminalGesture::text("WRONG-TYPED-ROUTE".into(), b"q".to_vec()));
+        expect_typed_f6(&worker, &text, LIMIT, "copy mode left the typed route inactive");
+
+        hold();
+        run(&["msg", "-t", "p05", "action", "enter-floating-move-mode"]);
+        expect_release();
+        worker.gesture(key(0x29, "Escape", KeyPhase::Press, None, b"\x1b"));
+        expect_typed_f6(&worker, &text, LIMIT, "floating edit mode left the typed route inactive");
+        println!("P05 mux modes released held E and restored typed input");
     }
-    page.expect(serde_json::json!(["keyup", "F6", "F6", false, null, "é漢🙂"]));
+
+    let (_service, worker) = if mux_modes
+        || std::env::var_os("VIVIDO_P05_DETACH_REATTACH").is_some()
+    {
+        let clients = || {
+            serde_json::from_slice::<serde_json::Value>(&run(&["msg", "-t", "p05", "list-clients"]))
+                .unwrap()
+        };
+        let before = clients();
+        let attached = before["clients"].as_array().unwrap();
+        assert_eq!(attached.len(), 1, "fixture requires one attached client");
+        let client = attached[0]["client_id"].as_u64().unwrap();
+
+        worker.gesture(plain_key(0x08, "e", KeyPhase::Press));
+        page.expect(serde_json::json!(["keydown", "e", "KeyE", false, null, text]));
+        run(&["msg", "-t", "p05", "detach-client", "--client-id", &client.to_string()]);
+        page.expect(serde_json::json!(["keyup", "e", "KeyE", false, null, text]));
+        assert!(clients()["clients"].as_array().unwrap().is_empty());
+        assert!(page.next_event(Instant::now() + Duration::from_millis(150)).is_none());
+        drop(worker);
+        drop(service);
+
+        let direct_pane = mux_modes.then_some(pane.as_str());
+        let (service, worker) = start_attachment(direct_pane, false);
+        expect_typed_f6(&worker, &text, LIMIT, "reattached pane did not get a fresh route");
+        let after = clients();
+        let attached = after["clients"].as_array().unwrap();
+        assert_eq!(attached.len(), 1, "fixture requires one reattached client");
+        if mux_modes {
+            assert_eq!(after["view"]["kind"], "pane");
+            assert_eq!(after["view"]["pane_id"], pane.parse::<u64>().unwrap());
+        }
+        let new_client = attached[0]["client_id"].as_u64().unwrap();
+        assert_ne!(new_client, client);
+        println!("P05 reattached client {client} as {new_client} after releasing held E");
+        (service, worker)
+    } else {
+        (service, worker)
+    };
 
     // A typed F12 ends Vrowser on release. Both gestures carry empty legacy encodings.
     let browser_pane: u64 = pane.parse().unwrap();
@@ -669,8 +1064,8 @@ fn p05_vvmux_native_keyboard() {
     worker.gesture(key(0x45, "F12", KeyPhase::Press, None, b""));
     worker.gesture(key(0x3f, "F6", KeyPhase::Press, None, b""));
     worker.gesture(key(0x3f, "F6", KeyPhase::Release, None, b""));
-    page.expect(serde_json::json!(["keydown", "F6", "F6", false, null, "é漢🙂"]));
-    page.expect(serde_json::json!(["keyup", "F6", "F6", false, null, "é漢🙂"]));
+    page.expect(serde_json::json!(["keydown", "F6", "F6", false, null, text]));
+    page.expect(serde_json::json!(["keyup", "F6", "F6", false, null, text]));
     assert!(browser_alive(), "the browser exited before the F12 release");
     worker.gesture(key(0x45, "F12", KeyPhase::Release, None, b""));
     let deadline = Instant::now() + LIMIT;

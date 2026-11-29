@@ -29,7 +29,7 @@ pub struct Terminal {
     /// Start bash, zsh, fish, and PowerShell with Vivido's integration loaded, so they report
     /// their prompts, commands, and working directory.
     pub shell_integration: bool,
-    /// Opt into the macOS host-owned terminal input path at pane launch.
+    /// Opt into host-owned terminal input on macOS or a direct Windows vvssh relay.
     pub typed_input: bool,
 }
 

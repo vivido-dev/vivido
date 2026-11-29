@@ -5076,7 +5076,7 @@ impl Processor {
                 self.evaluate_waiters(*window_id);
                 self.schedule_automation_timer(*window_id);
             },
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             (EventType::Terminal(TerminalEvent::PtyWriteRefused(token)), Some(window_id)) => {
                 if let Some(window) = self.windows.get_mut(window_id) {
                     window.automation.act.refuse_input(token);
@@ -6008,12 +6008,12 @@ impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionCon
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     fn terminal_input_enabled(&self) -> bool {
         self.vivid_service.terminal_input_enabled()
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     fn terminal_gesture(&self, gesture: crate::terminal::event_loop::TerminalGesture) {
         if let Err(error) = self.notifier.notify_terminal_gesture(gesture) {
             debug!("Failed to queue terminal input: {error}");
@@ -6599,7 +6599,7 @@ impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionCon
                 // Single-character IME commits are literal input.
                 text.as_bytes().to_vec()
             };
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             if self.terminal_input_enabled() {
                 use crate::terminal::event_loop::TerminalGesture;
                 let gesture = if bracketed {
@@ -7150,7 +7150,7 @@ impl input::Processor<EventProxy, ActionContext<'_, Notifier, EventProxy>> {
                         self.ctx.write_to_pty(text.into_bytes());
                     },
                     TerminalEvent::PtyWrite(text) => self.ctx.write_to_pty(text.into_bytes()),
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                     TerminalEvent::PtyWriteRefused(_) => {},
 
                     TerminalEvent::MouseCursorDirty => self.reset_mouse_cursor(),
@@ -7363,7 +7363,7 @@ impl input::Processor<EventProxy, ActionContext<'_, Notifier, EventProxy>> {
                             }
                             *self.ctx.dirty = true;
                             let bracketed = text.chars().count() > 1;
-                            #[cfg(target_os = "macos")]
+                            #[cfg(any(target_os = "macos", windows))]
                             if self.ctx.terminal_input_enabled()
                                 && !self.ctx.search_active()
                                 && self.ctx.display.command_palette().is_none()
@@ -7516,11 +7516,11 @@ impl EventListener for EventProxy {
                 }
                 // These replies already contain the parser's answer. A GPU presentation or a
                 // busy UI queue must not delay the child waiting for its status/cursor report.
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 let result = writer.0.send(crate::terminal::event_loop::Msg::TerminalReply(
                     text.into_bytes().into(),
                 ));
-                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
                 let result = writer.notify(text.into_bytes());
                 if result.is_err() {
                     debug!("Failed to queue terminal reply: PTY worker unavailable");

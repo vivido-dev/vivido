@@ -19,9 +19,8 @@ use crate::event::TYPING_SEARCH_DELAY;
 use crate::input::{ActionContext, Execute, Processor};
 use crate::scheduler::{TimerId, Topic};
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn terminal_key(key: &KeyEvent, mods: ModifiersState) -> vivid_protocol::terminal_input::Key {
-    use objc2_app_kit::{NSEvent, NSEventModifierFlags};
     use vivid_protocol::terminal_input::{Key as TypedKey, KeyLocation as Location, KeyPhase};
     let usage = match key.physical_key {
         PhysicalKey::Code(code) => crate::vivid::hid::usage(code).unwrap_or(0),
@@ -86,7 +85,15 @@ fn terminal_key(key: &KeyEvent, mods: ModifiersState) -> vivid_protocol::termina
     } else {
         KeyPhase::Press
     };
-    let caps_lock = NSEvent::modifierFlags_class().contains(NSEventModifierFlags::CapsLock);
+    #[cfg(target_os = "macos")]
+    let caps_lock = objc2_app_kit::NSEvent::modifierFlags_class()
+        .contains(objc2_app_kit::NSEventModifierFlags::CapsLock);
+    #[cfg(windows)]
+    let caps_lock = {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CAPITAL};
+        // SAFETY: The UI thread queries the current keyboard message's scalar toggle state.
+        unsafe { GetKeyState(i32::from(VK_CAPITAL)) & 1 != 0 }
+    };
     let modifiers = u8::from(mods.shift_key())
         | (u8::from(mods.control_key()) << 1)
         | (u8::from(mods.alt_key()) << 2)
@@ -107,7 +114,7 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
 
         // IME input will be applied on commit and shouldn't trigger key bindings.
         if self.ctx.display().ime.preedit().is_some() {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             if key.state == ElementState::Released
                 && self.ctx.terminal_input_enabled()
                 && !self.ctx.search_active()
@@ -193,7 +200,7 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
         let build_key_sequence = Self::should_build_sequence(&key, text, mode, mods);
         let is_modifier_key = Self::is_modifier_key(&key);
 
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         let terminal_key = self.ctx.terminal_input_enabled().then(|| {
             let native_mods = self.ctx.modifiers().state();
             let commit = (!native_mods.control_key() && !native_mods.super_key())
@@ -216,7 +223,7 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
             bytes
         };
 
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         if let Some((key, commit)) = terminal_key {
             if !is_modifier_key && !bytes.is_empty() {
                 self.ctx.on_terminal_input_start();
@@ -490,7 +497,7 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
             return;
         }
 
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         let typed = self.ctx.terminal_input_enabled().then(|| terminal_key(&key, mods));
         let reports_event = mode.contains(TermMode::REPORT_EVENT_TYPES)
             && (mode.contains(TermMode::REPORT_ALL_KEYS_AS_ESC)
@@ -506,7 +513,7 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
         } else {
             Vec::new()
         };
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         if let Some(key) = typed {
             self.ctx.terminal_gesture(crate::terminal::event_loop::TerminalGesture::key(
                 key, None, bytes,

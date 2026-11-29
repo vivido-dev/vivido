@@ -593,13 +593,13 @@ impl WindowContext {
         );
 
         #[cfg_attr(
-            not(target_os = "macos"),
-            allow(unused_mut, reason = "only macOS attaches a typed input worker")
+            not(any(target_os = "macos", windows)),
+            allow(unused_mut, reason = "typed input worker is platform-specific")
         )]
         let mut vivid_service = {
             #[cfg_attr(
-                not(target_os = "macos"),
-                allow(unused_mut, reason = "only macOS binds a typed input endpoint")
+                not(any(target_os = "macos", windows)),
+                allow(unused_mut, reason = "typed input endpoint is platform-specific")
             )]
             let mut service = match options.vivid_target {
                 VividTarget::Terminal => VividService::start(
@@ -619,6 +619,17 @@ impl WindowContext {
             );
             #[cfg(target_os = "macos")]
             configure_terminal_input(&mut service, &mut pty_config);
+            #[cfg(windows)]
+            if config.terminal.typed_input
+                && options.vivid_target == VividTarget::Terminal
+                && !display.window.is_embedded()
+            {
+                configure_windows_ssh_input(
+                    &mut service,
+                    &mut pty_config,
+                    display.size_info.into(),
+                );
+            }
             service.update_overlay_viewport(
                 f64::from(display.size_info.width()),
                 f64::from(display.size_info.height()),
@@ -727,7 +738,7 @@ impl WindowContext {
         // to be sent to the pty loop and ultimately written to the pty.
         let loop_tx = event_loop.channel();
         event_proxy.set_pty_writer(loop_tx.clone());
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         vivid_service.attach_terminal_input(loop_tx.clone())?;
 
         // Kick off the I/O thread.
@@ -1686,6 +1697,17 @@ impl WindowContext {
         );
         #[cfg(target_os = "macos")]
         configure_terminal_input(&mut new_service, &mut pty_config);
+        #[cfg(windows)]
+        if self.config.terminal.typed_input
+            && self.vivid_target == VividTarget::Terminal
+            && !self.display.window.is_embedded()
+        {
+            configure_windows_ssh_input(
+                &mut new_service,
+                &mut pty_config,
+                self.display.size_info.into(),
+            );
+        }
         let pty = tty::new(&pty_config, self.display.size_info.into(), self.ipc_window_id)
             .map_err(|error| {
                 IpcError::new("invalid_state", format!("failed to restart PTY: {error}"))
@@ -1715,7 +1737,7 @@ impl WindowContext {
             IpcError::new("invalid_state", format!("failed to restart PTY worker: {error}"))
         })?;
 
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         new_service.attach_terminal_input(event_loop.channel()).map_err(|error| {
             IpcError::new("invalid_state", format!("failed to attach input endpoint: {error}"))
         })?;
@@ -3818,6 +3840,31 @@ fn configure_terminal_input(service: &mut VividService, config: &mut tty::Option
             config.observe_input = false;
             log::warn!("Could not prepare the optional terminal input endpoint: {error}");
         },
+    }
+}
+
+#[cfg(windows)]
+fn configure_windows_ssh_input(
+    service: &mut VividService,
+    config: &mut tty::Options,
+    size: crate::terminal::event::WindowSize,
+) {
+    use crate::terminal::event_loop::input_relay::{PIPE_ENV, PIPE_SERVER_PID_ENV};
+    if !config.shell.as_ref().is_some_and(|shell| {
+        let program =
+            std::path::Path::new(&shell.program).file_name().and_then(|name| name.to_str());
+        program.is_some_and(|name| {
+            name.eq_ignore_ascii_case("vvssh") || name.eq_ignore_ascii_case("vvssh.exe")
+        }) && shell.args.iter().any(|arg| arg == "--terminal-input")
+    }) {
+        return;
+    }
+    match service.prepare_ssh_input(size) {
+        Ok(address) => {
+            config.env.insert(PIPE_ENV.into(), address.to_string_lossy().into_owned());
+            config.env.insert(PIPE_SERVER_PID_ENV.into(), std::process::id().to_string());
+        },
+        Err(error) => log::warn!("Could not prepare the optional Windows SSH input relay: {error}"),
     }
 }
 

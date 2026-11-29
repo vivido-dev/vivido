@@ -14,11 +14,16 @@ pub(crate) mod overlay;
 mod resume_wait;
 pub mod scene;
 mod session_status;
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) mod ssh_input;
 pub mod target;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod terminal_input;
 pub(crate) mod trace;
 mod transport;
+#[cfg(all(test, windows))]
+#[path = "terminal_input/tests/vrowser.rs"]
+mod windows_p05;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(unix)]
@@ -340,7 +345,7 @@ struct ServiceShared {
     trace: Mutex<trace::TraceJournal>,
     file_drops: Mutex<file_drop::FileDropManager>,
     desktop_input_focused: AtomicBool,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     terminal_input_focus_epoch: AtomicU64,
     /// Whether this window offers `file-drop-path-v1` and types committed remote paths.
     remote_drop_paste: AtomicBool,
@@ -562,6 +567,8 @@ pub struct VividService {
     listener_thread: Option<JoinHandle<()>>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     terminal_input: Option<terminal_input::Endpoint>,
+    #[cfg(windows)]
+    ssh_input: Option<ssh_input::Listener>,
     _directory: Option<TempDir>,
 }
 
@@ -601,6 +608,31 @@ impl VividService {
     #[cfg(target_os = "macos")]
     pub(crate) const fn terminal_input_enabled(&self) -> bool {
         self.terminal_input.is_some()
+    }
+
+    #[cfg(windows)]
+    pub(crate) const fn terminal_input_enabled(&self) -> bool {
+        self.ssh_input.is_some()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn prepare_ssh_input(
+        &mut self,
+        size: crate::terminal::event::WindowSize,
+    ) -> io::Result<&std::path::Path> {
+        let input = self.ssh_input.insert(ssh_input::Listener::bind(size)?);
+        Ok(&input.address)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn attach_terminal_input(
+        &mut self,
+        worker: crate::terminal::event_loop::EventLoopSender,
+    ) -> io::Result<()> {
+        if let Some(input) = &mut self.ssh_input {
+            input.start(worker, self.shared.clone(), self.shutdown.clone())?;
+        }
+        Ok(())
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -702,7 +734,7 @@ impl VividService {
             trace: Mutex::new(trace::TraceJournal::default()),
             file_drops: Mutex::new(file_drop::FileDropManager::default()),
             desktop_input_focused: AtomicBool::new(false),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             terminal_input_focus_epoch: AtomicU64::new(0),
             remote_drop_paste: AtomicBool::new(true),
         });
@@ -729,6 +761,8 @@ impl VividService {
             listener_thread: Some(listener_thread),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             terminal_input: None,
+            #[cfg(windows)]
+            ssh_input: None,
             _directory: directory,
         })
     }
@@ -1268,7 +1302,7 @@ impl VividService {
 
     /// Revoke input on every session, for a focus or policy transition the window observed.
     pub fn revoke_all_input(&self, reason: u64) {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         self.shared.terminal_input_focus_epoch.fetch_add(1, Ordering::AcqRel);
         let sessions = lock(&self.shared.registry).sessions.values().cloned().collect::<Vec<_>>();
         for session in sessions {
@@ -1602,6 +1636,10 @@ impl Drop for VividService {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(endpoint) = &mut self.terminal_input {
             endpoint.stop();
+        }
+        #[cfg(windows)]
+        if let Some(input) = &mut self.ssh_input {
+            input.join();
         }
         if let Some(thread) = self.listener_thread.take() {
             let _ = thread.join();

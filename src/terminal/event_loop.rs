@@ -30,13 +30,18 @@ use vvte::ansi::{self, Timeout as _};
 
 use crate::client_fault::{self, ClientFault, ClientFaultClass};
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod input_relay;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod terminal_gesture;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[doc(inline)]
+pub use terminal_gesture::TerminalGesture;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod terminal_input;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[doc(inline)]
-pub use terminal_input::{TerminalCommand, TerminalGesture};
+pub use terminal_input::TerminalCommand;
 
 /// Max bytes to read from the PTY before forced terminal synchronization.
 pub(crate) const READ_BUFFER_SIZE: usize = 0x10_0000;
@@ -85,18 +90,21 @@ pub enum Msg {
     TerminalControl(TerminalCommand),
 
     /// Native GUI input with an original legacy encoding.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     TerminalGesture(TerminalGesture),
 
     /// Parser-generated protocol reply independent of keyboard admission.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     TerminalReply(Cow<'static, [u8]>),
 
     /// Attach a locally authenticated vvssh keyboard pipe after the outer PTY drain.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     AttachTerminalRelay {
         /// The scoped claimant and its bounded link.
-        relay: crate::vivid::terminal_input::relay::Attachment,
+        relay: crate::vivid::ssh_input::Attachment,
+        /// Initial geometry used when no resize has reached the Windows worker yet.
+        #[cfg(windows)]
+        initial_size: WindowSize,
         /// Reports whether the worker admitted the attachment.
         reply: mpsc::SyncSender<bool>,
     },
@@ -208,12 +216,12 @@ where
                 } => {
                     // A quarantined pane retains its last safe frame, but client traffic must not
                     // continue accumulating behind the fault boundary.
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
-                    if state.terminal_input.busy() || state.relay_attached() {
+                    if state.input_route_busy() {
+                        #[cfg(any(unix, windows))]
                         if let Some(token) = completion {
                             self.event_proxy.send_event(Event::PtyWriteRefused(token));
                         }
-                        #[cfg(target_os = "macos")]
+                        #[cfg(any(target_os = "macos", windows))]
                         if completion.is_none()
                             && state.ssh_relay.as_ref().is_some_and(|relay| !relay.legacy(&bytes))
                         {
@@ -222,6 +230,10 @@ where
                         continue;
                     }
                     if !*quarantined {
+                        #[cfg(windows)]
+                        if !bytes.is_empty() {
+                            state.relay_cutover_closed = true;
+                        }
                         state.write_list.push_back(PendingInput {
                             bytes,
                             #[cfg(any(unix, windows))]
@@ -253,22 +265,33 @@ where
                         state.terminal_input.command(command, &self.pty, &mut state.write_list);
                     }
                 },
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 Msg::TerminalGesture(gesture) => {
-                    #[cfg(target_os = "macos")]
+                    #[cfg(any(target_os = "macos", windows))]
                     if let Some(relay) = &mut state.ssh_relay {
                         if !relay.gesture(gesture) {
                             state.ssh_relay = None;
                         }
                         continue;
                     }
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
                     if !*quarantined {
                         state.terminal_input.gesture(gesture, &self.pty, &mut state.write_list);
                     }
+                    #[cfg(windows)]
+                    if !*quarantined {
+                        let bytes = gesture.into_legacy();
+                        if !bytes.is_empty() {
+                            state.relay_cutover_closed = true;
+                            state
+                                .write_list
+                                .push_back(PendingInput { bytes: bytes.into(), completion: None });
+                        }
+                    }
                 },
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 Msg::TerminalReply(bytes) => {
-                    #[cfg(target_os = "macos")]
+                    #[cfg(any(target_os = "macos", windows))]
                     if let Some(relay) = &state.ssh_relay {
                         if !relay.reply(&bytes) {
                             state.ssh_relay = None;
@@ -293,6 +316,19 @@ where
                         state.ssh_relay = Some(relay);
                     }
                     let _ = reply.try_send(ready);
+                },
+                #[cfg(windows)]
+                Msg::AttachTerminalRelay { mut relay, initial_size, reply } => {
+                    let ready = !*quarantined
+                        && self.pty.owns_ssh_input_peer(relay.peer)
+                        && !state.relay_cutover_closed
+                        && !state.needs_write()
+                        && relay.resize(state.relay_window_size.unwrap_or(initial_size))
+                        && relay.focus();
+                    if reply.try_send(ready).is_ok() && ready {
+                        state.relay_cutover_closed = true;
+                        state.ssh_relay = Some(relay);
+                    }
                 },
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 Msg::SshInput { input, admission } => {
@@ -327,7 +363,11 @@ where
                     completion,
                 } => {
                     self.pty.on_resize(window_size);
-                    #[cfg(target_os = "macos")]
+                    #[cfg(windows)]
+                    {
+                        state.relay_window_size = Some(window_size);
+                    }
+                    #[cfg(any(target_os = "macos", windows))]
                     if state.ssh_relay.as_ref().is_some_and(|relay| !relay.resize(window_size)) {
                         state.ssh_relay = None;
                     }
@@ -591,7 +631,7 @@ where
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (a, b) => a.or(b),
                 };
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", windows))]
                 let timeout = if state.relay_attached() {
                     let interval = std::time::Duration::from_millis(15);
                     Some(timeout.map_or(interval, |original| original.min(interval)))
@@ -615,12 +655,9 @@ where
                     if state.end_overdue_sync(&mut *self.terminal.lock()) {
                         self.event_proxy.send_event(Event::Wakeup);
                     }
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
-                    if !state.terminal_input.busy() && !state.relay_attached() {
+                    if !state.input_route_busy() {
                         continue;
                     }
-                    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-                    continue;
                 }
 
                 // Handle channel events, if there are any.
@@ -636,6 +673,12 @@ where
                 #[cfg(target_os = "macos")]
                 if state.ssh_relay.as_mut().is_some_and(|relay| {
                     self.pty.observe_input_drain(relay.peer, false).is_err() || !relay.focus()
+                }) {
+                    state.ssh_relay = None;
+                }
+                #[cfg(windows)]
+                if state.ssh_relay.as_mut().is_some_and(|relay| {
+                    !self.pty.owns_ssh_input_peer(relay.peer) || !relay.focus()
                 }) {
                     state.ssh_relay = None;
                 }
@@ -860,7 +903,7 @@ struct PendingInput {
 pub struct Notifier(pub EventLoopSender);
 
 impl event::Notify for Notifier {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     fn notify_terminal_gesture(&self, gesture: TerminalGesture) -> Result<(), EventLoopSendError> {
         self.0.send(Msg::TerminalGesture(gesture))
     }
@@ -1110,8 +1153,12 @@ pub struct State {
     ssh_admission: Option<mpsc::SyncSender<()>>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     deferred_ssh_legacy: Option<Vec<u8>>,
-    #[cfg(target_os = "macos")]
-    ssh_relay: Option<crate::vivid::terminal_input::relay::Attachment>,
+    #[cfg(any(target_os = "macos", windows))]
+    ssh_relay: Option<crate::vivid::ssh_input::Attachment>,
+    #[cfg(windows)]
+    relay_cutover_closed: bool,
+    #[cfg(windows)]
+    relay_window_size: Option<WindowSize>,
     write_list: VecDeque<PendingInput>,
     writing: Option<Writing>,
     /// Dispatches synchronized updates as they arrive; `Term` and the read loop keep them from
@@ -1133,8 +1180,12 @@ impl Default for State {
             ssh_admission: None,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             deferred_ssh_legacy: None,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             ssh_relay: None,
+            #[cfg(windows)]
+            relay_cutover_closed: false,
+            #[cfg(windows)]
+            relay_window_size: None,
             write_list: VecDeque::new(),
             writing: None,
             parser: ansi::Processor::with_unbuffered_sync(),
@@ -1147,12 +1198,19 @@ impl Default for State {
 }
 
 impl State {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn relay_attached(&self) -> bool {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         return self.ssh_relay.is_some();
-        #[cfg(target_os = "linux")]
+        #[cfg(not(any(target_os = "macos", windows)))]
         false
+    }
+
+    fn input_route_busy(&self) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if self.terminal_input.busy() {
+            return true;
+        }
+        self.relay_attached()
     }
 
     /// Whether a synchronized update is pending, so the screen must not be presented yet.
@@ -1196,7 +1254,7 @@ impl State {
     fn reset_client_state(&mut self) {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         self.terminal_input.stop();
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         {
             self.ssh_relay = None;
         }

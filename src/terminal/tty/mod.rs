@@ -177,6 +177,12 @@ pub enum ChildEvent {
 /// notified if the PTY child process does something we care about (other than writing to the TTY).
 /// In particular, this allows for race-free child exit notification on UNIX (cf. `SIGCHLD`).
 pub trait EventedPty: EventedReadWrite {
+    /// Whether this is the live process Vivido launched as the Windows PTY child.
+    #[cfg(windows)]
+    fn owns_ssh_input_peer(&self, _pid: u32) -> bool {
+        false
+    }
+
     /// Verify that a local socket peer owns this terminal.
     ///
     /// # Errors

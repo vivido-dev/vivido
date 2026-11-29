@@ -169,6 +169,10 @@ impl EventedReadWrite for Pty {
 }
 
 impl EventedPty for Pty {
+    fn owns_ssh_input_peer(&self, pid: u32) -> bool {
+        self.child_watcher.is_live_process(pid)
+    }
+
     fn next_child_event(&mut self) -> Option<ChildEvent> {
         match self.child_watcher.event_rx().try_recv() {
             Ok(ev) => Some(ev),

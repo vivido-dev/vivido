@@ -124,7 +124,7 @@ impl ActState {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub(super) fn refuse_input(&mut self, token: u64) {
         if self.pending().is_some_and(|pending| pending.token == token) {
             self.finish(Err(IpcError::new(

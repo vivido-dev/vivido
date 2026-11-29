@@ -143,6 +143,17 @@ impl ChildExitWatcher {
     pub fn pid(&self) -> Option<NonZeroU32> {
         self.pid
     }
+
+    pub(super) fn is_live_process(&self, pid: u32) -> bool {
+        use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+        if self.pid.map(NonZeroU32::get) != Some(pid) {
+            return false;
+        }
+        // SAFETY: The watcher retains the child process handle; zero requests a nonblocking check.
+        unsafe { WaitForSingleObject(self.raw_handle(), 0) == WAIT_TIMEOUT }
+    }
 }
 
 impl Drop for ChildExitWatcher {

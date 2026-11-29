@@ -74,7 +74,7 @@ pub enum Event {
     PtyWriteComplete(u64),
 
     /// An existing terminal input grant refused a secondary PTY writer.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     PtyWriteRefused(u64),
 
     /// A tagged IPC resize was applied to the PTY master.
@@ -157,7 +157,7 @@ impl Debug for Event {
             Event::PtyOutput { start, end } => write!(f, "PtyOutput({start}..{end})"),
             #[cfg(any(unix, windows))]
             Event::PtyWriteComplete(token) => write!(f, "PtyWriteComplete({token})"),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Event::PtyWriteRefused(token) => write!(f, "PtyWriteRefused({token})"),
             #[cfg(any(unix, windows))]
             Event::PtyResizeComplete(token) => write!(f, "PtyResizeComplete({token})"),
@@ -196,7 +196,7 @@ pub trait Notify {
     /// # Errors
     ///
     /// Returns a delivery error if the destination cannot accept the gesture.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     fn notify_terminal_gesture(
         &self,
         gesture: super::event_loop::TerminalGesture,

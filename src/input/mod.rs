@@ -197,13 +197,13 @@ pub trait ActionContext<T: EventListener> {
     fn write_to_pty<B: Into<Cow<'static, [u8]>>>(&self, _data: B) {}
 
     /// Returns whether this route prepares native terminal input gestures.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     fn terminal_input_enabled(&self) -> bool {
         false
     }
 
     /// Routes an eligible native gesture together with its fallback bytes.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     fn terminal_gesture(&self, gesture: crate::terminal::event_loop::TerminalGesture) {
         self.write_to_pty(gesture.into_legacy());
     }
