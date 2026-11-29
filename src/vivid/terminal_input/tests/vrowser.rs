@@ -196,6 +196,38 @@ fn ssh_options() -> Vec<String> {
     ]
 }
 
+fn shell_word(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn remote_command(script: &str) -> Command {
+    let mut command = Command::new("ssh");
+    command.args(ssh_options()).args([
+        "-o",
+        "ConnectTimeout=5",
+        "-T",
+        &env("VIVIDO_P04_SSH_HOST"),
+        script,
+    ]);
+    command
+}
+
+fn read_remote_fixture_file(path: &str) -> Option<Vec<u8>> {
+    let output = remote_command(&format!("cat {} 2>/dev/null", shell_word(path))).output().unwrap();
+    output.status.success().then_some(output.stdout)
+}
+
+fn wait_for_remote_fixture_file(path: &str) -> Vec<u8> {
+    let deadline = Instant::now() + LIMIT;
+    loop {
+        if let Some(bytes) = read_remote_fixture_file(path) {
+            return bytes;
+        }
+        assert!(Instant::now() < deadline, "remote fixture file {path} was not published");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 struct HttpForward(Child);
 
 impl HttpForward {
@@ -395,35 +427,66 @@ fn p05_vvmux_native_keyboard() {
         return;
     };
     let temporary = tempfile::Builder::new().prefix("vt5-").tempdir_in("/tmp").unwrap();
-    let root = temporary.path();
-    let config = root.join("config.toml");
+    let remote_root = std::env::var("VIVIDO_P05_SSH_ROOT").ok();
+    let ssh = remote_root.is_some();
+    let local_root = temporary.path().canonicalize().unwrap();
+    let root = remote_root.as_deref().unwrap_or_else(|| local_root.to_str().unwrap());
+    let config = format!("{root}/config.toml");
     let opt_in = std::env::var_os("VIVIDO_P05_LEGACY").is_none();
+    let bulk_client = std::env::var("VIVIDO_P05_BULK_CLIENT").ok();
+    assert!(bulk_client.is_none() || (ssh && opt_in), "bulk load requires opted-in SSH");
     let typed_setting = if opt_in { "typed_input = true\n" } else { "" };
-    std::fs::write(&config, format!("[general]\n{typed_setting}[plugins]\nenabled = false\n"))
+    let configuration = format!("[general]\n{typed_setting}[plugins]\nenabled = false\n");
+    let command_path = if ssh {
+        let output = remote_command(&format!(
+            "umask 077; printf %s {} > {}",
+            shell_word(&configuration),
+            shell_word(&config),
+        ))
+        .output()
         .unwrap();
-    let command_path = std::env::join_paths(
-        std::iter::once(std::path::PathBuf::from(helper))
-            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())),
-    )
-    .unwrap();
-    let local_env = [
-        ("PATH", command_path.into_string().unwrap()),
-        ("XDG_RUNTIME_DIR", root.display().to_string()),
-        ("XDG_STATE_HOME", root.display().to_string()),
-        ("XDG_CONFIG_HOME", root.display().to_string()),
-        ("XDG_DATA_HOME", root.display().to_string()),
+        assert!(output.status.success(), "could not write the remote mux configuration");
+        format!("{helper}:/usr/local/bin:/usr/bin:/bin")
+    } else {
+        std::fs::write(&config, configuration).unwrap();
+        std::env::join_paths(
+            std::iter::once(std::path::PathBuf::from(helper))
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())),
+        )
+        .unwrap()
+        .into_string()
+        .unwrap()
+    };
+    let mux_env = [
+        ("PATH", command_path),
+        ("XDG_RUNTIME_DIR", root.to_owned()),
+        ("XDG_STATE_HOME", root.to_owned()),
+        ("XDG_CONFIG_HOME", root.to_owned()),
+        ("XDG_DATA_HOME", root.to_owned()),
         ("AGENT_MESH_WATCH", "off".into()),
-        ("HOME", root.canonicalize().unwrap().display().to_string()),
+        ("HOME", root.to_owned()),
         ("SHELL", "/bin/sh".into()),
         ("TERM", "xterm-256color".into()),
     ];
-    let mux_command = || {
-        let mut command = Command::new(&mux);
-        command.arg("--config").arg(&config).envs(local_env.clone());
-        command
+    let remote_args = |args: &[&str]| {
+        std::iter::once("env".to_owned())
+            .chain(mux_env.iter().map(|(key, value)| format!("{key}={value}")))
+            .chain([mux.clone(), "--config".into(), config.clone()])
+            .chain(args.iter().map(|arg| (*arg).to_owned()))
+            .collect::<Vec<_>>()
+    };
+    let mux_command = |args: &[&str]| {
+        if ssh {
+            let words: Vec<_> = remote_args(args).iter().map(|word| shell_word(word)).collect();
+            remote_command(&format!("exec {}", words.join(" ")))
+        } else {
+            let mut command = Command::new(&mux);
+            command.arg("--config").arg(&config).args(args).envs(mux_env.clone());
+            command
+        }
     };
     let run = |args: &[&str]| {
-        let output = mux_command().args(args).output().unwrap();
+        let output = mux_command(args).output().unwrap();
         assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
         output.stdout
     };
@@ -434,13 +497,22 @@ fn p05_vvmux_native_keyboard() {
             let _ = self.0.status();
         }
     }
-    let mut stop = mux_command();
-    stop.args(["kill-session", "-t", "p05"]).stdout(Stdio::null()).stderr(Stdio::null());
+    let mut stop = mux_command(&["kill-session", "-t", "p05"]);
+    stop.stdout(Stdio::null()).stderr(Stdio::null());
     let _stop = StopMux(stop);
     let page = Page::new();
+    let _forward = ssh.then(|| HttpForward::start(page.port()));
+    let browser_launcher = if ssh {
+        std::env::var("VIVIDO_P04_VROWSER_APPARMOR_PROFILE")
+            .ok()
+            .map(|profile| format!("/usr/bin/aa-exec -p {} -- ", shell_word(&profile)))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let browser_command = format!(
-        "exec '{}' --typed-input http://127.0.0.1:{}/",
-        browser.replace('\'', "'\\''"),
+        "exec {browser_launcher}{} --typed-input http://127.0.0.1:{}/",
+        shell_word(&browser),
         page.port()
     );
     let opened = run(&["msg", "-t", "p05", "run", &browser_command]);
@@ -466,29 +538,47 @@ fn p05_vvmux_native_keyboard() {
     };
     let mut service = VividService::start_with_wake(geometry, Arc::new(|_| {})).unwrap();
     let input_endpoint = service.prepare_terminal_input().unwrap().to_owned();
-    let mut child_env: std::collections::HashMap<_, _> =
-        local_env.iter().cloned().map(|(key, value)| (key.to_owned(), value)).collect();
-    child_env.extend([
+    let mut child_env = std::collections::HashMap::from([
         ("VIVID_ENDPOINT_CONTROL".into(), service.control_endpoint().to_owned()),
         ("VIVID_ROOT_SECRET".into(), service.root_secret().to_owned()),
         (INPUT_ENDPOINT.into(), input_endpoint),
     ]);
+    let attach = ["attach", "-t", "p05"];
+    let shell = if ssh {
+        let mode = std::env::var("VIVIDO_P04_SSH_MEDIA_MODE").unwrap_or_else(|_| "separate".into());
+        let mut args = vec![
+            format!("--{mode}-media-transport"),
+            "--terminal-input".into(),
+            "--no-agent-mesh".into(),
+            "--no-receive-drops".into(),
+        ];
+        args.extend(ssh_options());
+        args.push(env("VIVIDO_P04_SSH_HOST"));
+        if let Some(client) = &bulk_client {
+            // The shell execs the mux as the helper's foreground child. Its bulk producer
+            // runs independently on the same SSH media transports.
+            let script = format!(
+                "env -u VIVIDO_TERMINAL_INPUT_ENDPOINT -u VIVIDO_TERMINAL_INPUT_ROOT_SECRET \
+                 VIVIDO_P05_BULK_ROOT={} VIVIDO_P04_SSH_MEDIA_MODE={} {} \
+                 --exact p05_bulk_pressure_during_nested_terminal_input >{} 2>&1 & exec \"$@\"",
+                shell_word(root),
+                shell_word(&mode),
+                shell_word(client),
+                shell_word(&format!("{root}/bulk.log")),
+            );
+            args.extend(["sh".into(), "-c".into(), script, "sh".into()]);
+        }
+        args.extend(remote_args(&attach));
+        child_env.insert("VVSSH_REMOTE_INPUT_HELPER".into(), env("VIVIDO_P04_SSH_HELPER"));
+        Shell::new(env("VIVIDO_P04_SSH_LOCAL"), args)
+    } else {
+        child_env.extend(mux_env.iter().map(|(key, value)| ((*key).to_owned(), value.clone())));
+        let mut args = vec!["--config".into(), config.clone()];
+        args.extend(attach.map(str::to_owned));
+        Shell::new(mux.clone(), args)
+    };
     let pty = tty::new(
-        &Options {
-            shell: Some(Shell::new(
-                mux.clone(),
-                vec![
-                    "--config".into(),
-                    config.display().to_string(),
-                    "attach".into(),
-                    "-t".into(),
-                    "p05".into(),
-                ],
-            )),
-            env: child_env,
-            observe_input: true,
-            ..Options::default()
-        },
+        &Options { shell: Some(shell), env: child_env, observe_input: true, ..Options::default() },
         WindowSize { num_lines: 24, num_cols: 80, cell_width: 8, cell_height: 16 },
         1,
     )
@@ -496,6 +586,9 @@ fn p05_vvmux_native_keyboard() {
     let worker = Worker::with_output_drain(pty, true);
     service.set_desktop_input_focus(true);
     service.attach_terminal_input(worker.sender.clone()).unwrap();
+    if bulk_client.is_some() {
+        assert_eq!(wait_for_remote_fixture_file(&format!("{root}/bulk-ready")), b"ready");
+    }
     // Pane startup and attachment both publish terminal modes. Finish processing the startup
     // boundary before injecting the first test gesture.
     let startup = Instant::now() + Duration::from_millis(300);
@@ -535,16 +628,21 @@ fn p05_vvmux_native_keyboard() {
 
     run(&["msg", "-t", "p05", "focus", "--pane-id", "1"]);
     page.expect(serde_json::json!(["keyup", "d", "KeyD", false, null, "é漢🙂"]));
-    let mark = root.join("legacy");
-    let bytes = format!("printf 'legacy' > '{}'\n", mark.display());
+    let mark = format!("{root}/legacy");
+    let bytes = format!("printf 'legacy' > {}\n", shell_word(&mark));
+    let read_mark =
+        || if ssh { read_remote_fixture_file(&mark) } else { std::fs::read(&mark).ok() };
     let deadline = Instant::now() + LIMIT;
-    while !mark.exists() {
+    loop {
+        if let Some(received) = read_mark() {
+            assert_eq!(received, b"legacy");
+            break;
+        }
         worker
             .gesture(TerminalGesture::text("WRONG-TYPED-ROUTE".into(), bytes.as_bytes().to_vec()));
         assert!(Instant::now() < deadline, "neighboring shell did not receive its legacy bytes");
         std::thread::sleep(Duration::from_millis(100));
     }
-    assert_eq!(std::fs::read(mark).unwrap(), b"legacy");
     assert!(page.next_event(Instant::now() + Duration::from_millis(150)).is_none());
     run(&["msg", "-t", "p05", "focus", "--pane-id", &pane]);
     let deadline = Instant::now() + LIMIT;
@@ -558,4 +656,36 @@ fn p05_vvmux_native_keyboard() {
         assert!(Instant::now() < deadline, "refocused pane did not get a fresh route");
     }
     page.expect(serde_json::json!(["keyup", "F6", "F6", false, null, "é漢🙂"]));
+
+    // A typed F12 ends Vrowser on release. Both gestures carry empty legacy encodings.
+    let browser_pane: u64 = pane.parse().unwrap();
+    let browser_alive = || {
+        let layout: serde_json::Value =
+            serde_json::from_slice(&run(&["msg", "-t", "p05", "list-tabs"])).unwrap();
+        layout["tabs"].as_array().unwrap().iter().any(|tab| {
+            tab["pane_ids"].as_array().unwrap().iter().any(|id| id.as_u64() == Some(browser_pane))
+        })
+    };
+    worker.gesture(key(0x45, "F12", KeyPhase::Press, None, b""));
+    worker.gesture(key(0x3f, "F6", KeyPhase::Press, None, b""));
+    worker.gesture(key(0x3f, "F6", KeyPhase::Release, None, b""));
+    page.expect(serde_json::json!(["keydown", "F6", "F6", false, null, "é漢🙂"]));
+    page.expect(serde_json::json!(["keyup", "F6", "F6", false, null, "é漢🙂"]));
+    assert!(browser_alive(), "the browser exited before the F12 release");
+    worker.gesture(key(0x45, "F12", KeyPhase::Release, None, b""));
+    let deadline = Instant::now() + LIMIT;
+    while browser_alive() {
+        assert!(Instant::now() < deadline, "the typed F12 release did not exit the browser");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    if bulk_client.is_some() {
+        let stop = remote_command(&format!(": > {}", shell_word(&format!("{root}/bulk-stop"))))
+            .status()
+            .unwrap();
+        assert!(stop.success(), "could not stop the fixture bulk producer");
+        let result = wait_for_remote_fixture_file(&format!("{root}/bulk-result"));
+        let result: serde_json::Value = serde_json::from_slice(&result).unwrap();
+        println!("P05 SSH bulk metrics {result}");
+    }
 }

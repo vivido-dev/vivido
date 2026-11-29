@@ -82,7 +82,7 @@ impl BulkLoad {
         Self { session, track, channel, stop, sender }
     }
 
-    fn finish(self) -> serde_json::Value {
+    fn finish(self, record_count_field: &str) -> serde_json::Value {
         // Sample while the producer still has outstanding work, before ending the load.
         let pressure = self.channel.take_send_pressure();
         let observed = self.session.query_track(&self.track).unwrap();
@@ -99,11 +99,29 @@ impl BulkLoad {
         serde_json::json!({
             "media_bytes": observed.cumulative_body_bytes,
             "media_records": observed.cumulative_media_records,
-            "records_during_grant": pressure.records,
+            (record_count_field): pressure.records,
             "bulk_flow_ms": pressure.flow_limited.as_millis(),
             "bulk_write_ms": pressure.transport.as_millis(),
         })
     }
+}
+
+#[test]
+fn p05_bulk_pressure_during_nested_terminal_input() {
+    let Some(root) = std::env::var_os("VIVIDO_P05_BULK_ROOT") else { return };
+    let root = std::path::PathBuf::from(root);
+    let mode = std::env::var("VIVIDO_P04_SSH_MEDIA_MODE").unwrap();
+    let load = BulkLoad::start(&mode);
+    let deadline = Instant::now() + Duration::from_secs(45);
+    std::fs::write(root.join("bulk-ready"), b"ready").unwrap();
+    while !root.join("bulk-stop").exists() {
+        assert!(Instant::now() < deadline, "nested input fixture did not stop its bulk load");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let result = load.finish("records_during_fixture");
+    let temporary = root.join("bulk-result.tmp");
+    std::fs::write(&temporary, result.to_string()).unwrap();
+    std::fs::rename(temporary, root.join("bulk-result")).unwrap();
 }
 
 struct Renewals {
@@ -337,7 +355,7 @@ fn ssh_terminal_input_claimant() {
     report("FALLBACK");
     if !sample.is_empty() {
         let active_ms = active_at.elapsed().as_secs_f64() * 1000.0;
-        let media = media.map(BulkLoad::finish);
+        let media = media.map(|load| load.finish("records_during_grant"));
         assert!(renewals.longest <= RENEW_LIMIT, "renewal interval {:?}", renewals.longest);
         report(&format!(
             "METRICS {}",
