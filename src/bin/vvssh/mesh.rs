@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use super::RemotePlatform;
 use super::askpass::UnattendedCredentials;
+use super::extend_without_control_reuse;
 
 /// `vvagent bridge` exit statuses (see `vvagent bridge --help`).
 const CLOSED: i32 = 0;
@@ -63,13 +64,11 @@ pub(super) fn lane_arguments(
         "-o".into(),
         "ControlMaster=no".into(),
         "-o".into(),
-        "ControlPath=none".into(),
-        "-o".into(),
         "ServerAliveInterval=15".into(),
         "-o".into(),
         "ServerAliveCountMax=3".into(),
     ];
-    arguments.extend(connection.iter().cloned());
+    extend_without_control_reuse(&mut arguments, connection);
     arguments.push(remote_command(platform).into());
     arguments
 }
@@ -294,7 +293,10 @@ mod tests {
     #[test]
     fn the_lane_dials_the_destination_over_its_own_connection_and_carries_no_secret() {
         let connection: Vec<OsString> =
-            vec!["-p".into(), "2222".into(), "-J".into(), "bastion".into(), "user@buildbox".into()];
+            ["-p", "2222", "-J", "bastion", "-S", "/tmp/user-control", "user@buildbox"]
+                .into_iter()
+                .map(Into::into)
+                .collect();
         let arguments = lane_arguments(OsStr::new("ssh"), &connection, RemotePlatform::Posix, 4242);
         let text: Vec<String> =
             arguments.iter().map(|argument| argument.to_string_lossy().into_owned()).collect();
@@ -306,11 +308,23 @@ mod tests {
         let carrier = &text[split + 1..];
         assert_eq!(carrier[0], "ssh");
         assert!(carrier.windows(2).any(|pair| pair == ["-o", "ControlMaster=no"]));
-        assert!(carrier.windows(2).any(|pair| pair == ["-o", "ControlPath=none"]));
         assert!(carrier.contains(&"-T".to_owned()));
-        // The user's own connection options, in order, then the far side's command.
-        let options = &carrier[carrier.len() - 6..carrier.len() - 1];
-        assert_eq!(options, ["-p", "2222", "-J", "bastion", "user@buildbox"]);
+        // The final -S must win even when the caller named a terminal control socket.
+        let options = &carrier[carrier.len() - 10..carrier.len() - 1];
+        assert_eq!(
+            options,
+            [
+                "-p",
+                "2222",
+                "-J",
+                "bastion",
+                "-S",
+                "/tmp/user-control",
+                "-S",
+                "none",
+                "user@buildbox"
+            ]
+        );
         assert!(carrier.last().unwrap().contains("vvagent bridge --serve"));
         for argument in &text {
             assert!(

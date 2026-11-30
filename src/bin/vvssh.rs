@@ -28,6 +28,11 @@ use askpass::CredentialBroker;
 const REALTIME_READY: &[u8; 16] = b"VIVID-REAL-READY";
 const BULK_READY: &[u8; 16] = b"VIVID-BULK-READY";
 const SHARED_VIVID_READY: &[u8; 16] = b"VIVID-CTRL-READY";
+// These exit statuses identify the shell after authentication. A forced command that
+// merely exits successfully must not be mistaken for either platform.
+const WINDOWS_PROBE_STATUS: i32 = 23;
+const POSIX_PROBE_STATUS: i32 = 24;
+const PLATFORM_PROBE: &str = r#"cmd.exe /d /c exit 0 && exit 23 || sh -c "exit 24""#;
 
 const HELP: &str = r#"Forward the current Vivido window's Vivid endpoint over SSH.
 
@@ -78,6 +83,19 @@ struct MediaForward {
     lane: &'static str,
     arguments: Vec<OsString>,
     ready_marker: &'static [u8; 16],
+}
+
+struct StartingMedia(Vec<(MediaForward, Child)>);
+
+impl Drop for StartingMedia {
+    fn drop(&mut self) {
+        for (_, child) in &mut self.0 {
+            let _ = child.kill();
+        }
+        for (_, child) in &mut self.0 {
+            let _ = child.wait();
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -290,24 +308,14 @@ fn run() -> Result<u8, String> {
         let _ = cleanup_remote_paths(&credential_broker, &ssh, &built, remote_platform);
         return Err(format!("could not transfer Vivid root secret: {error}"));
     }
-    let mut media = Vec::with_capacity(built.media.len());
-    for forward in std::mem::take(&mut built.media) {
-        let (lane, arguments) = (forward.lane, forward.arguments.clone());
-        match start_media_forward(&credential_broker, &ssh, forward) {
-            Ok(child) => media.push(media::MediaLane::start(
-                lane,
-                ssh.clone(),
-                arguments,
-                credential_broker.unattended(),
-                child,
-            )),
+    let media =
+        match start_media_forwards(&credential_broker, &ssh, std::mem::take(&mut built.media)) {
+            Ok(media) => media,
             Err(error) => {
-                drop(media);
                 let _ = cleanup_remote_paths(&credential_broker, &ssh, &built, remote_platform);
                 return Err(error);
             },
-        }
-    }
+        };
     // The agent mesh rides its own connection and its own lifetime: it may reconnect while the
     // session lasts, and it ends when the session does.
     let mesh_lane = (agent_mesh && !keyboard).then(mesh::local_vvagent).flatten().map(|vvagent| {
@@ -351,46 +359,54 @@ fn run() -> Result<u8, String> {
     Ok(status.code().and_then(|code| u8::try_from(code).ok()).unwrap_or(1))
 }
 
-fn start_media_forward(
+fn start_media_forwards(
     credential_broker: &CredentialBroker,
     ssh: &OsStr,
-    forward: MediaForward,
-) -> Result<Child, String> {
-    let mut command = credential_broker.command(ssh, forward.lane);
-    let mut child = command
-        .args(forward.arguments)
-        // The POSIX helper waits on this pipe. Keeping it owned by the child handle binds the
-        // remote listener to this vvssh invocation without placing media on stdin.
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|error| {
-            format!("could not start separate {} transport: {error}", forward.lane)
+    forwards: Vec<MediaForward>,
+) -> Result<Vec<media::MediaLane>, String> {
+    let mut pending = StartingMedia(Vec::with_capacity(forwards.len()));
+    // The provisioned endpoints are independent. Let their SSH handshakes overlap,
+    // then validate every readiness marker before handing the lanes to supervision.
+    for forward in forwards {
+        let child = credential_broker
+            .command(ssh, forward.lane)
+            .args(&forward.arguments)
+            // The helper holds the remote listener until this pipe closes.
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|error| {
+                format!("could not start separate {} transport: {error}", forward.lane)
+            })?;
+        pending.0.push((forward, child));
+    }
+    for (forward, child) in &mut pending.0 {
+        let mut ready = [0_u8; 16];
+        let stdout = child.stdout.as_mut().ok_or_else(|| {
+            format!("separate {} transport has no readiness channel", forward.lane)
         })?;
-    let mut ready = [0_u8; 16];
-    let readiness = child
-        .stdout
-        .as_mut()
-        .ok_or_else(|| format!("separate {} transport has no readiness channel", forward.lane))
-        .and_then(|stdout| {
-            stdout.read_exact(&mut ready).map_err(|error| {
-                format!("separate {} transport did not become ready: {error}", forward.lane)
-            })
-        });
-    if let Err(error) = readiness {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(error);
+        stdout.read_exact(&mut ready).map_err(|error| {
+            format!("separate {} transport did not become ready: {error}", forward.lane)
+        })?;
+        if &ready != forward.ready_marker {
+            return Err(format!(
+                "separate {} transport returned an invalid readiness marker",
+                forward.lane
+            ));
+        }
     }
-    if &ready != forward.ready_marker {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(format!(
-            "separate {} transport returned an invalid readiness marker",
-            forward.lane
-        ));
-    }
-    Ok(child)
+    Ok(std::mem::take(&mut pending.0)
+        .into_iter()
+        .map(|(forward, child)| {
+            media::MediaLane::start(
+                forward.lane,
+                ssh.to_owned(),
+                forward.arguments,
+                credential_broker.unattended(),
+                child,
+            )
+        })
+        .collect())
 }
 
 fn take_media_transport_flags(arguments: &mut Vec<OsString>) -> Result<bool, String> {
@@ -537,6 +553,26 @@ fn ssh_option_takes_value(argument: &str) -> bool {
     )
 }
 
+fn connection_options_end(connection: &[OsString]) -> usize {
+    let mut index = 0;
+    while index + 1 < connection.len() {
+        let argument = connection[index].to_string_lossy();
+        if argument == "--" {
+            break;
+        }
+        index += if argument.len() == 2 && ssh_option_takes_value(&argument) { 2 } else { 1 };
+    }
+    index
+}
+
+fn extend_without_control_reuse(arguments: &mut Vec<OsString>, connection: &[OsString]) {
+    let (options, destination) = connection.split_at(connection_options_end(connection));
+    arguments.extend_from_slice(options);
+    // OpenSSH's -S overrides ControlPath from -o or config. Apply it after any user -S.
+    arguments.extend(["-S".into(), "none".into()]);
+    arguments.extend_from_slice(destination);
+}
+
 fn matches_argument(argument: &OsStr, candidates: &[&str]) -> bool {
     candidates.iter().any(|candidate| argument == OsStr::new(candidate))
 }
@@ -546,6 +582,15 @@ fn detect_remote_platform(
     ssh: &OsStr,
     connection: &[OsString],
 ) -> Result<RemotePlatform, String> {
+    // POSIX shells and the default Windows cmd shell can identify themselves in
+    // one SSH connection. Retain the separate probes for other login shells,
+    // including Windows PowerShell, that do not parse this compound command.
+    match remote_probe_status(credential_broker, ssh, connection, "probe-platform", PLATFORM_PROBE)?
+    {
+        Some(WINDOWS_PROBE_STATUS) => return Ok(RemotePlatform::Windows),
+        Some(POSIX_PROBE_STATUS) => return Ok(RemotePlatform::Posix),
+        _ => {},
+    }
     let windows_status = remote_probe_status(
         credential_broker,
         ssh,
@@ -553,13 +598,13 @@ fn detect_remote_platform(
         "probe-windows",
         "cmd.exe /d /c exit 23",
     )?;
-    if windows_status == Some(23) {
+    if windows_status == Some(WINDOWS_PROBE_STATUS) {
         return Ok(RemotePlatform::Windows);
     }
 
     let posix_status =
         remote_probe_status(credential_broker, ssh, connection, "probe-posix", "sh -c 'exit 24'")?;
-    if posix_status == Some(24) {
+    if posix_status == Some(POSIX_PROBE_STATUS) {
         return Ok(RemotePlatform::Posix);
     }
 
@@ -665,14 +710,7 @@ fn build_posix_ssh_arguments(
     if keyboard || helper.is_some() {
         // Override even an explicit -t on the user's command: the credential
         // provisioning stream and the application lifetime stream require no PTY.
-        let mut index = 0;
-        while index + 1 < connection.len() {
-            let argument = connection[index].to_string_lossy();
-            if argument == "--" {
-                break;
-            }
-            index += if argument.len() == 2 && ssh_option_takes_value(&argument) { 2 } else { 1 };
-        }
+        let index = connection_options_end(&connection);
         if helper.is_some() {
             // An explicit -S can override -o ControlPath. Set it last so the terminal and
             // forwarded Vivid streams cannot join the same preexisting SSH master.
@@ -805,8 +843,6 @@ fn posix_media_forward(
         OsString::from("-o"),
         OsString::from("ControlMaster=no"),
         OsString::from("-o"),
-        OsString::from("ControlPath=none"),
-        OsString::from("-o"),
         OsString::from("ServerAliveInterval=15"),
         OsString::from("-o"),
         OsString::from("ServerAliveCountMax=3"),
@@ -819,7 +855,7 @@ fn posix_media_forward(
         OsString::from("-R"),
         OsString::from(remote_forward),
     ];
-    arguments.extend(connection.iter().cloned());
+    extend_without_control_reuse(&mut arguments, connection);
     arguments.push(OsString::from(format!("printf {ready_text}; cat >/dev/null")));
     MediaForward { lane, arguments, ready_marker }
 }
@@ -909,8 +945,6 @@ fn windows_media_forward(
         OsString::from("-o"),
         OsString::from("ControlMaster=no"),
         OsString::from("-o"),
-        OsString::from("ControlPath=none"),
-        OsString::from("-o"),
         OsString::from("ServerAliveInterval=15"),
         OsString::from("-o"),
         OsString::from("ServerAliveCountMax=3"),
@@ -919,7 +953,7 @@ fn windows_media_forward(
         OsString::from("-R"),
         OsString::from(remote_forward),
     ];
-    arguments.extend(connection.iter().cloned());
+    extend_without_control_reuse(&mut arguments, connection);
     // The SSH session owns this helper's lifetime. Waiting on stdin made the Windows forward
     // disappear when that incidental stream reached EOF even though the interactive session was
     // still live; the next track generation then saw WSAECONNREFUSED.
@@ -1126,6 +1160,104 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn platform_probe_detects_posix_and_preserves_single_command_fallback() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let broker = CredentialBroker::new(std::process::id(), 33).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let shell = r#"PATH="$1:/bin" exec /bin/sh -c "$2""#;
+        let connection =
+            ["-c".into(), shell.into(), "ssh".into(), directory.path().as_os_str().into()];
+        assert_eq!(
+            detect_remote_platform(&broker, OsStr::new("/bin/sh"), &connection).unwrap(),
+            RemotePlatform::Posix
+        );
+        let cmd = directory.path().join("cmd.exe");
+        std::fs::write(&cmd, "#!/bin/sh\n[ \"$*\" = '/d /c exit 0' ]\n").unwrap();
+        std::fs::set_permissions(&cmd, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            detect_remote_platform(&broker, OsStr::new("/bin/sh"), &connection).unwrap(),
+            RemotePlatform::Windows
+        );
+        let calls = directory.path().join("calls");
+        let legacy_ssh = r#"
+            printf '%s\n' "$2" >> "$1"
+            case "$2" in
+                "cmd.exe /d /c exit 23") exit 23 ;;
+                *) exit 0 ;;
+            esac
+        "#;
+        let connection =
+            vec!["-c".into(), legacy_ssh.into(), "ssh".into(), calls.as_os_str().into()];
+        assert_eq!(
+            detect_remote_platform(&broker, OsStr::new("/bin/sh"), &connection).unwrap(),
+            RemotePlatform::Windows
+        );
+        assert_eq!(
+            std::fs::read_to_string(calls).unwrap().lines().collect::<Vec<_>>(),
+            [PLATFORM_PROBE, "cmd.exe /d /c exit 23"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn media_forwards_start_together_and_retire_on_readiness_failure() {
+        let broker = CredentialBroker::new(std::process::id(), 32).unwrap();
+        for good_marker in [true, false] {
+            let directory = tempfile::tempdir().unwrap();
+            let realtime = directory.path().join("realtime");
+            let bulk = directory.path().join("bulk");
+            let script = r#"
+                printf '%s' "$$" > "$1"
+                tries=0
+                while [ ! -s "$2" ]; do
+                    tries=$((tries + 1))
+                    [ "$tries" -lt 100 ] || exit 1
+                    sleep 0.02
+                done
+                printf '%s' "$3"
+                exec /bin/cat >/dev/null
+            "#;
+            let forward = |lane, own: &Path, other: &Path, marker, reply: &str| MediaForward {
+                lane,
+                arguments: vec![
+                    "-c".into(),
+                    script.into(),
+                    lane.into(),
+                    own.into(),
+                    other.into(),
+                    reply.into(),
+                ],
+                ready_marker: marker,
+            };
+            let reply = if good_marker { "VIVID-REAL-READY" } else { "wrong-lane-ready" };
+            let result = start_media_forwards(
+                &broker,
+                OsStr::new("/bin/sh"),
+                vec![
+                    forward("realtime", &realtime, &bulk, REALTIME_READY, reply),
+                    forward("bulk", &bulk, &realtime, BULK_READY, "VIVID-BULK-READY"),
+                ],
+            );
+            if good_marker {
+                assert_eq!(result.unwrap().len(), 2);
+            } else {
+                assert_eq!(
+                    result.err().unwrap(),
+                    "separate realtime transport returned an invalid readiness marker"
+                );
+            }
+            for path in [&realtime, &bulk] {
+                let pid = std::fs::read_to_string(path).unwrap();
+                let alive =
+                    std::process::Command::new("/bin/kill").args(["-0", &pid]).output().unwrap();
+                assert!(!alive.status.success(), "media child {pid} is still alive");
+            }
+        }
+    }
+
     #[test]
     fn helper_pipe_is_explicit_and_does_not_request_an_openssh_pty() {
         let target = "/tmp/local-control.sock".to_owned();
@@ -1202,10 +1334,10 @@ mod tests {
         assert!(command.contains("VIVID_ENDPOINT_CONTROL="));
         assert!(!command.contains("VIVID_ENDPOINT_BULK="));
         assert!(!command.contains("VIVID_ENDPOINT_REALTIME="));
-        let ssh_end = ["-S", "none", "-T", "--", "host"].map(OsString::from);
-        for args in [&built.interactive, &forward.arguments] {
-            assert!(args[..args.len() - 1].ends_with(&ssh_end));
-        }
+        let terminal_end = ["-S", "none", "-T", "--", "host"].map(OsString::from);
+        assert!(built.interactive[..built.interactive.len() - 1].ends_with(&terminal_end));
+        let forward_end = ["-T", "-S", "none", "--", "host"].map(OsString::from);
+        assert!(forward.arguments[..forward.arguments.len() - 1].ends_with(&forward_end));
     }
 
     #[cfg(unix)]
@@ -1403,7 +1535,7 @@ mod tests {
         assert_eq!(bulk.lane, "bulk");
         for forward in &built.media {
             assert!(forward.arguments.iter().any(|argument| argument == "ControlMaster=no"));
-            assert!(forward.arguments.iter().any(|argument| argument == "ControlPath=none"));
+            assert!(forward.arguments.windows(2).any(|pair| pair == ["-S", "none"]));
             assert!(forward.arguments.iter().any(|argument| {
                 argument
                     .to_string_lossy()
@@ -1412,6 +1544,30 @@ mod tests {
         }
         assert!(realtime.arguments.last().unwrap().to_string_lossy().contains("VIVID-REAL-READY"));
         assert!(bulk.arguments.last().unwrap().to_string_lossy().contains("VIVID-BULK-READY"));
+    }
+
+    #[test]
+    fn user_control_socket_is_kept_for_login_and_overridden_on_media_lanes() {
+        let connection = ["-p", "2222", "-S", "/tmp/user-control", "--", "host"];
+        for platform in [RemotePlatform::Posix, RemotePlatform::Windows] {
+            let built = build_ssh_arguments(
+                invocation(&connection, &[]),
+                "tcp:127.0.0.1:4321",
+                7,
+                9,
+                true,
+                false,
+                platform,
+            )
+            .unwrap();
+            assert_eq!(&built.setup[..connection.len()], &connection);
+            let login = &built.interactive[built.interactive.len() - connection.len() - 1..];
+            assert_eq!(&login[..connection.len()], &connection);
+            for forward in built.media {
+                let suffix = &forward.arguments[forward.arguments.len() - 7..];
+                assert_eq!(&suffix[..6], ["-S", "/tmp/user-control", "-S", "none", "--", "host"]);
+            }
+        }
     }
 
     #[test]
