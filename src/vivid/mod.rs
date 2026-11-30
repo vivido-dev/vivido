@@ -3981,7 +3981,9 @@ fn dispatch_control(
                     let generation = map.required_u64(10).map_err(|_| {
                         ControlError::bad_message("PLAY generation").with_track(identity)
                     })?;
-                    let synchronized = map.required_u64(9).ok() == Some(2);
+                    let policy = map.required_u64(9).ok();
+                    let synchronized = policy == Some(2);
+                    let paused = policy == Some(3);
                     // This presenter retains one timed video picture rather than a decoded
                     // video queue. Do not admit a buffer promise that it cannot honor. Linked
                     // audio has its own bounded prebuffer; video-only starts still require an
@@ -3996,8 +3998,12 @@ fn dispatch_control(
                         || rate != 1_i64 << 32
                         || map.required_u64(7).ok() != Some(1)
                         || map.required_u64(8).ok() != Some(0)
-                        || (!synchronized && map.required_u64(9).ok() != Some(1))
+                        || (!synchronized && !paused && policy != Some(1))
                         || (synchronized && !session.supports(registry::TIMED_MEDIA_SYNC))
+                        || (paused
+                            && (!session.supports(registry::TIMED_MEDIA_PAUSED)
+                                || minimum != 0
+                                || start == i64::MIN))
                         || (map.optional(11).is_some()
                             && (!synchronized
                                 || map
@@ -4013,24 +4019,41 @@ fn dispatch_control(
                         .with_track(identity));
                     }
                     if let Some(output) = &output {
+                        if paused
+                            && (output.control().paused_clock().is_none()
+                                || (output.control().rendered_frames() != 0
+                                    && output.clock_pts() != Some(start)))
+                        {
+                            return Err(ControlError::bad_state(
+                                "audio must hold the target or have a fresh timeline",
+                            )
+                            .with_track(identity));
+                        }
                         output.validate_play(start, minimum).map_err(|_| {
                             ControlError::bad_state("audio PLAY exceeds output capacity")
                                 .with_track(identity)
                         })?;
                     }
+                    let policy = if paused {
+                        vivid_sdk::StartPolicy::Paused
+                    } else if synchronized {
+                        vivid_sdk::StartPolicy::Synchronized
+                    } else {
+                        vivid_sdk::StartPolicy::AfterMinimumBuffer
+                    };
                     shared
                         .scene
-                        .configure_playback(identity, start, synchronized)
+                        .configure_playback(identity, start, policy)
                         .map_err(|message| ControlError::state(message).with_track(identity))?;
                     if let Some(output) = &output {
-                        if synchronized {
+                        if synchronized || paused {
                             output.pause();
                         }
                         output.configure_play(start, minimum).map_err(|_| {
                             ControlError::bad_state("audio PLAY exceeds output capacity")
                                 .with_track(identity)
                         })?;
-                        if !synchronized {
+                        if !synchronized && !paused {
                             output.start();
                         }
                     }
@@ -4056,6 +4079,7 @@ fn dispatch_control(
                             "start_pts_us": start,
                             "minimum_buffer_us": minimum,
                             "maximum_latency_us": maximum,
+                            "remain_paused": paused,
                             "rate_q32_32": rate,
                             "audio_output_updated": output.is_some(),
                         }),
@@ -8873,6 +8897,31 @@ mod tests {
             frozen >= target_pts_us && frozen - target_pts_us <= seek_elapsed_us,
             "the frozen clock {frozen} exceeded its PLAY/PAUSE interval {seek_elapsed_us}"
         );
+
+        replacement.send_raster(1, 2, &[0x44, 0x55, 0x66, 0xff].repeat(4), false).unwrap();
+        session
+            .wait_track(
+                &track,
+                TrackWaitCondition::MilestoneSet,
+                Some(MILESTONE_OUTPUT_READY),
+                1_000_000,
+            )
+            .unwrap();
+        let exact = 8_000_000;
+        session
+            .play_with(
+                &track,
+                vivid_sdk::PlayOptions {
+                    start_pts_us: exact,
+                    minimum_buffer_us: 0,
+                    maximum_latency_us: 1_000_000,
+                    start_policy: vivid_sdk::StartPolicy::Paused,
+                    hold_serial: None,
+                },
+            )
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(service.scene.playback_state(identity, None), Some((3, exact)));
         replacement.close().unwrap();
         session.close().unwrap();
     }

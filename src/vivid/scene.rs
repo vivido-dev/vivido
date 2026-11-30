@@ -262,6 +262,7 @@ impl Track {
 #[derive(Debug, Clone, Copy)]
 struct PlaybackClock {
     synchronized_pending: bool,
+    positioned_paused: bool,
     start_pts_us: i64,
     /// The media epoch this exact start was published for.
     ///
@@ -280,6 +281,7 @@ impl PlaybackClock {
     fn started(start_pts_us: i64, start_media_epoch: u32) -> Self {
         Self {
             synchronized_pending: false,
+            positioned_paused: false,
             start_pts_us,
             start_media_epoch,
             started_at: Some(Instant::now()),
@@ -1128,7 +1130,11 @@ impl SharedScene {
             } else {
                 3
             },
-            audio_pts.unwrap_or_else(|| clock.current_pts_us()),
+            if clock.positioned_paused {
+                clock.start_pts_us
+            } else {
+                audio_pts.unwrap_or_else(|| clock.current_pts_us())
+            },
         ))
     }
 
@@ -1533,14 +1539,14 @@ impl SharedScene {
         identity: TrackIdentity,
         start_pts_us: i64,
     ) -> Result<(), &'static str> {
-        self.configure_playback(identity, start_pts_us, false)
+        self.configure_playback(identity, start_pts_us, vivid_sdk::StartPolicy::AfterMinimumBuffer)
     }
 
     pub fn configure_playback(
         &self,
         identity: TrackIdentity,
         start_pts_us: i64,
-        synchronized: bool,
+        policy: vivid_sdk::StartPolicy,
     ) -> Result<(), &'static str> {
         let mut state = self.lock();
         let master = state.tracks.get(&identity).ok_or("track does not exist")?;
@@ -1555,30 +1561,43 @@ impl SharedScene {
             .values()
             .copied()
             .filter_map(|track_id| identity.surface().track(track_id).ok())
+            .filter(|id| {
+                state.tracks.get(id).is_some_and(|track| {
+                    track.configuration.mode == TrackMode::Timed && track.lifecycle == 1
+                })
+            })
             .collect::<Vec<_>>();
-        let mut started = false;
+        if active.is_empty() {
+            return Err("PLAY surface has no active timed tracks");
+        }
+        let paused = policy == vivid_sdk::StartPolicy::Paused;
+        if paused
+            && (!active.contains(&identity)
+                || active.iter().any(|id| {
+                    state.tracks[id].playback.is_some_and(|clock| {
+                        clock.started_at.is_some() || clock.synchronized_pending
+                    })
+                }))
+        {
+            return Err("PLAY positioning needs a paused timed group");
+        }
+        if active.iter().any(|id| state.tracks[id].state.revision.advance().is_err()) {
+            return Err("track revision exhausted");
+        }
+        let synchronized = policy == vivid_sdk::StartPolicy::Synchronized;
         for candidate in active {
-            let Some(track) = state.tracks.get_mut(&candidate) else {
-                continue;
-            };
-            if track.configuration.mode != TrackMode::Timed || track.lifecycle != 1 {
-                continue;
-            }
-            track.playback = Some(PlaybackClock::started(start_pts_us, track.state.media_epoch));
-            if synchronized {
-                let clock = track.playback.as_mut().unwrap();
+            let track = state.tracks.get_mut(&candidate).expect("validated timed track");
+            let mut clock = PlaybackClock::started(start_pts_us, track.state.media_epoch);
+            if synchronized || paused {
                 clock.started_at = None;
-                clock.synchronized_pending = true;
+                clock.synchronized_pending = synchronized;
+                clock.positioned_paused = paused;
                 track.state.milestones &= !MILESTONE_CLOCK_STARTED;
             } else {
                 track.state.milestones |= MILESTONE_CLOCK_STARTED;
             }
-            track.state.revision =
-                track.state.revision.advance().map_err(|_| "track revision exhausted")?;
-            started = true;
-        }
-        if !started {
-            return Err("PLAY surface has no active timed tracks");
+            track.playback = Some(clock);
+            track.state.revision = track.state.revision.advance().expect("validated revision");
         }
         self.0.changed.notify_all();
         Ok(())
@@ -3367,7 +3386,9 @@ mod tests {
         let config = scene.lock().tracks[&track_identity].configuration.clone();
         scene.create_track(other_track, config).unwrap();
         let other_revision = scene.track_status(other_track).unwrap().state.revision;
-        scene.configure_playback(track_identity, 1_000_001, true).unwrap();
+        scene
+            .configure_playback(track_identity, 1_000_001, vivid_sdk::StartPolicy::Synchronized)
+            .unwrap();
         assert_eq!(scene.playback_state(track_identity, None), Some((1, 1_000_001)));
         assert!(!scene.try_start_synchronized(track_identity, true));
         let mut frame = (*scene.latest_frame(track_identity).unwrap()).clone();
@@ -3380,7 +3401,9 @@ mod tests {
         assert!(!scene.try_start_synchronized(track_identity, true));
         assert_eq!(scene.track_status(other_track).unwrap().state.revision, other_revision);
         assert!(scene.playback_state(other_track, None).is_none());
-        scene.configure_playback(track_identity, 2_000_000, true).unwrap();
+        scene
+            .configure_playback(track_identity, 2_000_000, vivid_sdk::StartPolicy::Synchronized)
+            .unwrap();
         scene.pause_playback(track_identity).unwrap();
         assert!(!scene.try_start_synchronized(track_identity, true));
         assert_eq!(scene.playback_state(track_identity, None), Some((3, 2_000_000)));
