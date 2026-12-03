@@ -93,7 +93,7 @@ impl Route {
     ) -> io::Result<Arc<Transport>> {
         let identity = self
             .next_transport
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| value.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| value.checked_add(1))
             .ok()
             .and_then(NonZeroU64::new)
             .ok_or_else(|| io::Error::other("terminal input transport identity exhausted"))?;
@@ -177,7 +177,7 @@ impl Transport {
         self.live()
             && self
                 .latest_epoch
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |last| {
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |last| {
                     (epoch > last).then_some(epoch)
                 })
                 .is_ok()

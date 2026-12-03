@@ -47,7 +47,7 @@ pub(super) fn submitted(marker: Option<(u16, u64)>) {
     if let Some((id, snapshot)) = marker
         && let Some(submit) = uptime_ns()
         && ROWS
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < LIMIT).then_some(n + 1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < LIMIT).then_some(n + 1))
             .is_ok()
     {
         eprintln!("vv-animation-source {id} {snapshot} {submit}");
