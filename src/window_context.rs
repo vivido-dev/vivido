@@ -1287,8 +1287,8 @@ impl WindowContext {
     pub fn display_directory(&self) -> Option<PathBuf> {
         self.terminal
             .lock()
-            .working_directory()
-            .map(PathBuf::from)
+            .reported_directory()
+            .map(|(_, path)| PathBuf::from(path))
             .or_else(|| self.probed_working_directory())
     }
 
@@ -3017,8 +3017,8 @@ impl WindowContext {
         // The terminal lock is already held here and not reentrant, so this resolves the same
         // preference as [`Self::current_directory`] inline instead of calling it.
         let current_directory = terminal
-            .working_directory()
-            .map(PathBuf::from)
+            .reported_directory()
+            .map(|(_, path)| PathBuf::from(path))
             .or_else(|| self.probed_working_directory())
             .map(|path| path.to_string_lossy().into_owned());
         #[cfg(unix)]
@@ -3126,6 +3126,27 @@ impl WindowContext {
         {
             inspect["overlay_stream_check"] = self.display.overlay_stream_for_check();
         }
+        inspect["shell_zones"] = json_value!(terminal.shell_zones().rev().take(128).collect::<Vec<_>>().into_iter().rev()
+                .map(|zone| {
+                    use crate::osc_notification::ShellIntegrationMarker as Marker;
+                    let kind = match zone.kind {
+                        Marker::PromptStart => "prompt",
+                        Marker::InputStart => "input",
+                        Marker::CommandOutputStart => "output",
+                        Marker::CommandFinished { .. } => unreachable!("completion is a boundary"),
+                    };
+                    let point = |(point, side): (crate::terminal::index::Point, _)| json_value!({
+                        "line": point.line.0, "column": point.column.0,
+                        "after_cell": side == crate::terminal::index::Side::Right,
+                    });
+                    json_value!({"kind": kind, "start": point(zone.start), "end": point(zone.end), "exit_code": zone.exit_code})
+                }).collect::<Vec<_>>());
+        inspect["reported_directory"] =
+            json_value!(terminal.reported_directory().map(|(host, path)| json_value!({
+                "host": host,
+                "path": path,
+                "local": crate::daemon::is_local_host(host),
+            })));
         inspect["clipboard_prompt"] = clipboard_prompt.into();
         inspect["shell_integration"] =
             self.shell_integration.map(tty::IntegratedShell::name).into();

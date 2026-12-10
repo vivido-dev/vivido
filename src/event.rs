@@ -4923,11 +4923,14 @@ impl Processor {
                 }
             },
             #[cfg(any(unix, windows))]
-            (EventType::Terminal(TerminalEvent::WorkingDirectory(directory)), Some(window_id)) => {
+            (
+                EventType::Terminal(TerminalEvent::WorkingDirectory { host, path }),
+                Some(window_id),
+            ) => {
                 self.automation.emit(
                     self.windows.get(window_id).map(WindowContext::ipc_window_id),
                     "directory_changed",
-                    serde_json::json!({"directory": directory}),
+                    serde_json::json!({"directory": path, "host": host}),
                 );
                 // The terminal itself holds the reported directory; there is no window state
                 // to update.
@@ -5721,6 +5724,8 @@ pub enum EventType {
     AutomationTick,
     /// Toggle the terminal cursor blink phase.
     BlinkCursor,
+    /// Redraw blinking terminal text at its next phase change.
+    BlinkText,
     /// Stop blinking after the configured inactivity timeout.
     BlinkCursorTimeout,
     /// Advance to the next terminal search match.
@@ -6058,6 +6063,17 @@ impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionCon
         }
 
         *self.dirty |= lines_changed != 0;
+    }
+
+    fn shell_prompt_scroll(&mut self, direction: Direction) {
+        if let Some(scroll) = self.terminal.shell_prompt_scroll(direction) {
+            self.scroll(scroll);
+        }
+    }
+
+    fn select_shell_output(&mut self) {
+        let point = self.mouse.point(&self.size_info(), self.terminal.grid().display_offset());
+        *self.dirty |= self.terminal.select_shell_output(point);
     }
 
     // Copy text selection.
@@ -6502,11 +6518,21 @@ impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionCon
         };
 
         match &hint.action() {
-            // Launch an external program.
-            HintAction::Command(command) => {
-                let mut args = command.args().to_vec();
-                args.push(text.into());
-                self.spawn_daemon(command.program(), &args);
+            action @ (HintAction::Command(_) | HintAction::Action(HintInternalAction::Open)) => {
+                let directory = self.terminal.reported_directory();
+                let Some(argument) =
+                    hint_launch_argument(&text, hint.hyperlink().is_some(), directory)
+                else {
+                    return;
+                };
+                if let HintAction::Command(command) = action {
+                    let mut args =
+                        command.args().iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
+                    args.push(argument);
+                    self.spawn_daemon(command.program(), &args);
+                } else {
+                    self.open_default_hint(&argument);
+                }
             },
             // Copy the text to the clipboard.
             HintAction::Action(HintInternalAction::Copy) => {
@@ -6561,12 +6587,19 @@ impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionCon
         }
         match prompt.into_request() {
             clipboard_prompt::Request::Paste(text) => self.paste(&text, true),
-            clipboard_prompt::Request::Read { text, reply, .. } => {
+            clipboard_prompt::Request::Read { text, reply, .. }
+                if self.terminal.is_focused
+                    && self.config.terminal.osc52.0.read != ClipboardAccess::Deny =>
+            {
                 self.write_to_pty(reply(&text).into_bytes());
             },
-            clipboard_prompt::Request::Write { clipboard, text } => {
-                self.clipboard.store(clipboard, text);
+            clipboard_prompt::Request::Write { targets, text }
+                if self.terminal.is_focused
+                    && self.config.terminal.osc52.0.write != ClipboardAccess::Deny =>
+            {
+                self.store_osc52(&targets, text);
             },
+            clipboard_prompt::Request::Read { .. } | clipboard_prompt::Request::Write { .. } => (),
         }
     }
 
@@ -6637,6 +6670,67 @@ impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionCon
 }
 
 impl<'a, N: Notify + 'a, T: EventListener> ActionContext<'a, N, T> {
+    fn open_default_hint(&self, target: &OsStr) {
+        #[cfg(target_os = "macos")]
+        self.spawn_daemon("open", [target]);
+
+        #[cfg(not(any(target_os = "macos", windows)))]
+        self.spawn_daemon("xdg-open", [target]);
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use std::ptr::null;
+            use windows_sys::Win32::UI::Shell::ShellExecuteW;
+            use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+            let target = target.encode_wide().chain([0]).collect::<Vec<_>>();
+            // SAFETY: target is a NUL-terminated UTF-16 buffer valid for the call; the other
+            // pointer arguments are optional and null. The path is passed directly to the shell.
+            let result = unsafe {
+                ShellExecuteW(
+                    std::ptr::null_mut(),
+                    null(),
+                    target.as_ptr(),
+                    null(),
+                    null(),
+                    SW_SHOWNORMAL,
+                )
+            };
+            if result as isize <= 32 {
+                warn!("Unable to open terminal hint");
+            }
+        }
+    }
+
+    fn store_osc52(&mut self, targets: &[crate::terminal::osc52::Target], text: String) {
+        use crate::terminal::osc52::Target;
+
+        let shared: Arc<str> = text.into();
+        for &target in targets {
+            match target {
+                Target::Native(clipboard) => self.clipboard.store(clipboard, shared.as_ref()),
+                Target::Buffer(index) => self.terminal.set_osc52_buffer(index, Arc::clone(&shared)),
+            }
+        }
+    }
+
+    fn load_osc52(&mut self, targets: &[crate::terminal::osc52::Target]) -> (String, String) {
+        use crate::terminal::osc52::{MAX_TEXT_BYTES, Target};
+
+        for &target in targets {
+            let text = match target {
+                Target::Native(clipboard) => self.clipboard.load(clipboard),
+                Target::Buffer(index) => self.terminal.osc52_buffer(index),
+            };
+            if let Some(text) = text.filter(|text| !text.is_empty() && text.len() <= MAX_TEXT_BYTES)
+            {
+                return (target.name(), text);
+            }
+        }
+        (targets.first().map_or_else(|| "selection".into(), |target| target.name()), String::new())
+    }
+
     /// Ask the user about a program's OSC 52 request.
     ///
     /// A request arriving while another prompt waits is dropped as if denied, so a program
@@ -6999,6 +7093,7 @@ impl input::Processor<EventProxy, ActionContext<'_, Notifier, EventProxy>> {
                         *self.ctx.dirty = true;
                     }
                 },
+                EventType::BlinkText => *self.ctx.dirty = true,
                 EventType::BlinkCursorTimeout => {
                     // Disable blinking after timeout reached.
                     let timer_id = TimerId::new(Topic::BlinkCursor, self.ctx.display.window.id());
@@ -7033,7 +7128,7 @@ impl input::Processor<EventProxy, ActionContext<'_, Notifier, EventProxy>> {
                     },
                     // The reported directory lives on the terminal; the IPC processor already
                     // emitted `directory_changed` before dropping the event.
-                    TerminalEvent::WorkingDirectory(_) => (),
+                    TerminalEvent::WorkingDirectory { .. } => (),
                     // Shell markers fold into per-window automation state; the IPC
                     // processor already applied the marker before dropping the event.
                     TerminalEvent::ShellIntegration(_) => (),
@@ -7084,57 +7179,40 @@ impl input::Processor<EventProxy, ActionContext<'_, Notifier, EventProxy>> {
                         );
                         self.ctx.mark_dirty();
                     },
-                    // OSC 52 from a program; the terminal already dropped denied directions.
-                    TerminalEvent::ClipboardStore(clipboard, text)
+                    TerminalEvent::ClipboardStore(targets, text)
                         if self.ctx.terminal.is_focused =>
                     {
-                        // Without a primary selection a store to it does nothing, so there is
-                        // nothing to ask about.
-                        let reachable = clipboard == ClipboardType::Clipboard
-                            || self.ctx.clipboard.has_selection();
+                        let targets = targets.resolve(self.ctx.clipboard.has_selection());
                         match self.ctx.config.terminal.osc52.0.write {
-                            ClipboardAccess::Allow => self.ctx.clipboard.store(clipboard, text),
-                            ClipboardAccess::Ask if reachable => {
-                                self.ctx.ask_clipboard(clipboard_prompt::Request::Write {
-                                    clipboard,
-                                    text,
-                                })
-                            },
-                            ClipboardAccess::Ask | ClipboardAccess::Deny => (),
-                        }
-                    },
-                    TerminalEvent::ClipboardLoad(clipboard, reply)
-                        if self.ctx.terminal.is_focused =>
-                    {
-                        match self.ctx.config.terminal.osc52.0.read {
-                            ClipboardAccess::Allow => {
-                                let Some(text) = self.ctx.clipboard.load(clipboard) else {
-                                    return;
-                                };
-                                self.ctx.write_to_pty(reply(&text).into_bytes())
-                            },
-                            // The prompt shows, and an answer sends, the text as it is now.
+                            ClipboardAccess::Allow => self.ctx.store_osc52(&targets, text),
                             ClipboardAccess::Ask => {
-                                let Some(text) = self.ctx.clipboard.load(clipboard) else {
-                                    return;
-                                };
-                                // Without a primary selection that load read the clipboard, so
-                                // the prompt names the clipboard.
-                                let clipboard = if self.ctx.clipboard.has_selection() {
-                                    clipboard
-                                } else {
-                                    ClipboardType::Clipboard
-                                };
-                                self.ctx.ask_clipboard(clipboard_prompt::Request::Read {
-                                    clipboard,
+                                self.ctx.ask_clipboard(clipboard_prompt::Request::Write {
+                                    targets: targets.into_vec(),
                                     text,
-                                    reply,
                                 })
                             },
                             ClipboardAccess::Deny => (),
                         }
                     },
-                    // An unfocused terminal neither reads nor sets the clipboard.
+                    TerminalEvent::ClipboardLoad(targets, reply)
+                        if self.ctx.terminal.is_focused =>
+                    {
+                        let access = self.ctx.config.terminal.osc52.0.read;
+                        if access != ClipboardAccess::Deny {
+                            let targets = targets.resolve(self.ctx.clipboard.has_selection());
+                            let (source, text) = self.ctx.load_osc52(&targets);
+                            if access == ClipboardAccess::Ask {
+                                self.ctx.ask_clipboard(clipboard_prompt::Request::Read {
+                                    source,
+                                    text,
+                                    reply,
+                                });
+                            } else {
+                                self.ctx.write_to_pty(reply(&text).into_bytes());
+                            }
+                        }
+                    },
+                    // An unfocused terminal neither reads nor sets a selection.
                     TerminalEvent::ClipboardStore(..) | TerminalEvent::ClipboardLoad(..) => (),
                     TerminalEvent::ColorRequest(index, format) => {
                         let color = match self.ctx.terminal().colors()[index] {
@@ -7704,7 +7782,61 @@ impl std::fmt::Debug for SearchState {
     }
 }
 
-// Debug omits user content and native resources, and never acquires application locks.
+/// Resolve file hints using the shell's local OSC 7 directory.
+fn hint_launch_argument(
+    text: &str,
+    hyperlink: bool,
+    directory: Option<(&str, &str)>,
+) -> Option<std::ffi::OsString> {
+    use crate::osc_notification::{decode_file_path, parse_working_directory};
+
+    if text.split_at_checked(7).is_some_and(|(prefix, _)| prefix.eq_ignore_ascii_case("file://")) {
+        let url = text.split(['?', '#']).next()?;
+        let report = parse_working_directory(url.as_bytes())?;
+        return crate::daemon::is_local_host(&report.host).then(|| text.into());
+    }
+    let file_path =
+        text.get(..5).filter(|prefix| prefix.eq_ignore_ascii_case("file:")).map(|_| &text[5..]);
+    let path = if let Some(path) = file_path {
+        PathBuf::from(decode_file_path(path)?)
+    } else if !text.contains(':')
+        && (hyperlink || text.starts_with("./") || text.starts_with("../") || text.contains('/'))
+    {
+        PathBuf::from(if hyperlink { decode_file_path(text)? } else { text.to_owned() })
+    } else {
+        return Some(text.into());
+    };
+
+    if path.is_absolute() {
+        return Some(path.into_os_string());
+    }
+    let Some((host, cwd)) = directory else {
+        return Some(text.into());
+    };
+    if !crate::daemon::is_local_host(host) {
+        return None;
+    }
+    let cwd = reported_working_directory(cwd)?;
+    Some(cwd.join(path).into_os_string())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn resolves_file_hints_in_the_reported_local_directory() {
+    let directory = Some(("localhost", "/tmp/project"));
+    for (text, hyperlink) in [("file:sub/a%20b", false), ("sub/a%20b", true)] {
+        let resolved = hint_launch_argument(text, hyperlink, directory).unwrap();
+        assert_eq!(resolved, "/tmp/project/sub/a b");
+    }
+    let remote = Some(("remote.example", "/tmp/project"));
+    assert!(hint_launch_argument("file:sub/a", false, remote).is_none());
+    assert!(hint_launch_argument("file://remote.example/tmp/a", true, remote).is_none());
+    assert_eq!(
+        hint_launch_argument("https://example.com/a", true, remote).unwrap(),
+        "https://example.com/a",
+    );
+}
+
 impl<N, T> std::fmt::Debug for ActionContext<'_, N, T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ActionContext").finish_non_exhaustive()

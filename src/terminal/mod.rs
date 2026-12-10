@@ -10,11 +10,14 @@ pub mod event_loop;
 pub mod graphics;
 pub mod grid;
 pub mod index;
+pub mod osc52;
 pub mod selection;
+mod shell_zones;
 pub mod sync;
 pub mod term;
 /// Thread types and operations.
 pub mod thread;
+mod tmux;
 pub mod tty;
 
 #[cfg(all(test, vivido_ref_tests))]

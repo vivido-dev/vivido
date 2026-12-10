@@ -11,6 +11,8 @@ use crate::terminal::term::{ClipboardAccess, Osc52};
 pub struct Terminal {
     /// OSC52 clipboard policy.
     pub osc52: SerdeOsc52,
+    /// Text sent back to the PTY in response to ENQ.
+    pub answerback: String,
     /// Ask before pasting text that would run commands in an application without bracketed paste.
     pub paste_protection: bool,
     /// Allow terminal applications to create desktop notifications through OSC 9/99.
@@ -37,6 +39,7 @@ impl Default for Terminal {
     fn default() -> Self {
         Self {
             osc52: Default::default(),
+            answerback: String::new(),
             paste_protection: true,
             osc_notifications: true,
             progress: true,
@@ -171,6 +174,7 @@ fn clipboard_access(value: &str) -> Option<ClipboardAccess> {
 
 impl_config_deserialize!(Terminal {
     osc52,
+    answerback,
     paste_protection,
     osc_notifications,
     progress,

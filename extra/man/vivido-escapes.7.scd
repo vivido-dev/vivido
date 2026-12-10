@@ -15,6 +15,11 @@ All whitespace in escape sequences is solely for formatting purposes and all
 relevant spaces are denoted as *SP*. The escape parameters are omitted for
 brevity.
 
+# C0 controls
+
+- *ENQ* (0x05) sends the configured `terminal.answerback` to the application.
+  Set up to 20 UTF-8 bytes in the `[terminal]` table. The default is empty.
+
 # ESC codes - ESC
 
 [[ *ESCAPE*
@@ -59,6 +64,9 @@ brevity.
 |  _ESC M_
 :  Implemented
 :[
+|  _ESC N_ / _ESC O_
+:  Implemented
+:[ Single-shift G2 or G3 for one graphic character. Also accepts 0x8E and 0x8F.
 |  _ESC Z_
 :  Implemented
 :[
@@ -124,7 +132,7 @@ brevity.
 :[ Modes: *4*, *20*
 |  _CSI ? h_
 :  Partial
-:[ Modes: *1*, *3*, *6*, *7*, *12*, *25*, *1000*, *1002*, *1004*, *1005*, *1006*, *1007*, *1042*, *1049*, *2004*, *2026*
+:[ Modes: *1*, *3*, *5*, *6*, *7*, *12*, *25*, *69*, *1000*, *1002*, *1004*, *1005*, *1006*, *1007*, *1042*, *1049*, *2004*, *2026*, *2031*
 |  _CSI I_
 :  Implemented
 :[
@@ -134,6 +142,12 @@ brevity.
 |  _CSI K_
 :  Implemented
 :[
+|  _CSI ? J_ / _CSI ? K_
+:  Implemented
+:[ Selective erase. Erases unprotected characters.
+|  _CSI " q_
+:  Implemented
+:[ Select character protection (DECSCA).
 |  _CSI L_
 :  Implemented
 :[
@@ -155,6 +169,12 @@ brevity.
 |  _CSI n_
 :  Implemented
 :[
+|  _CSI ? 996 n_
+:  Implemented
+:[ Reports the configured terminal color scheme. Mode 2031 enables change reports.
+|  _CSI > q_
+:  Implemented
+:[ Reports the Vivido name and version (XTVERSION).
 |  _CSI P_
 :  Implemented
 :[
@@ -175,7 +195,7 @@ brevity.
 :[
 |  _CSI s_
 :  Implemented
-:[
+:[ Save cursor. With mode 69 enabled, sets left and right margins instead.
 |  _CSI T_
 :  Implemented
 :[
@@ -224,6 +244,9 @@ brevity.
 |  _OSC 4_
 :  Implemented
 :[
+|  _OSC 7_
+:  Implemented
+:[ Shell working directory as a file URI with host and path
 |  _OSC 8_
 :  Implemented
 :[
@@ -241,7 +264,7 @@ brevity.
 :[ Only *CursorShape* is supported
 |  _OSC 52_
 :  Implemented
-:[ Only *clipboard* and *primary selection* supported
+:[ Selection lists with clipboard, primary, secondary, and cut buffers; subject to focus and policy
 |  _OSC 104_
 :  Implemented
 :[
@@ -254,12 +277,18 @@ brevity.
 |  _OSC 112_
 :  Implemented
 :[
+|  _OSC 133_
+:  Implemented
+:[ Shell prompt, input, and output marks with scrollback navigation and output selection
 
 # DCS (Device Control String) - ESC P
 
 [[ *ESCAPE*
 :[ *STATUS*
 :[ *NOTE*
+|  _DCS tmux; … ST_
+:  Implemented
+:[ Passthrough with doubled ESC bytes. Limited to 64 KiB decoded per envelope and four layers.
 |  _DCS = s_
 :  Rejected
 :[ _CSI ? 2026 h/l_ is used instead

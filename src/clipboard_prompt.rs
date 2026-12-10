@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 
-use crate::terminal::term::ClipboardType;
+use crate::terminal::osc52::Target;
 
 /// Most lines of the text shown; the rest are counted.
 pub const PREVIEW_LINES: usize = 6;
@@ -28,9 +28,9 @@ pub enum Request {
     /// The user pasted text that would run commands.
     Paste(String),
     /// A program asked for the clipboard's contents, which are `text`.
-    Read { clipboard: ClipboardType, text: String, reply: ReadReply },
+    Read { source: String, text: String, reply: ReadReply },
     /// A program asked to replace the clipboard's contents with `text`.
-    Write { clipboard: ClipboardType, text: String },
+    Write { targets: Vec<Target>, text: String },
 }
 
 impl fmt::Debug for Request {
@@ -38,8 +38,8 @@ impl fmt::Debug for Request {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Request::Paste(_) => f.write_str("Paste"),
-            Request::Read { clipboard, .. } => write!(f, "Read({clipboard:?})"),
-            Request::Write { clipboard, .. } => write!(f, "Write({clipboard:?})"),
+            Request::Read { source, .. } => write!(f, "Read({source})"),
+            Request::Write { targets, .. } => write!(f, "Write({targets:?})"),
         }
     }
 }
@@ -145,11 +145,11 @@ impl ClipboardPrompt {
     pub fn title(&self) -> String {
         match &self.request {
             Request::Paste(_) => String::from("Paste text that could run commands?"),
-            Request::Read { clipboard, .. } => {
-                format!("Let a program read the {}?", clipboard_name(*clipboard))
+            Request::Read { source, .. } => {
+                format!("Let a program read the {source}?")
             },
-            Request::Write { clipboard, .. } => {
-                format!("Let a program replace the {}?", clipboard_name(*clipboard))
+            Request::Write { targets, .. } => {
+                format!("Let a program replace the {}?", target_names(targets))
             },
         }
     }
@@ -170,12 +170,12 @@ impl ClipboardPrompt {
                     first.to_uppercase().chain(characters).collect()
                 })
             },
-            Request::Read { clipboard, .. } if self.lines == 0 => {
-                format!("The {} is empty.", clipboard_name(*clipboard))
+            Request::Read { source, .. } if self.lines == 0 => {
+                format!("The {source} is empty.")
             },
             Request::Read { .. } => String::from("The program would receive this text:"),
-            Request::Write { clipboard, .. } if self.lines == 0 => {
-                format!("The program would empty the {}.", clipboard_name(*clipboard))
+            Request::Write { targets, .. } if self.lines == 0 => {
+                format!("The program would empty the {}.", target_names(targets))
             },
             Request::Write { .. } => String::from("The program would copy this text:"),
         }
@@ -237,11 +237,8 @@ impl ClipboardPrompt {
     }
 }
 
-fn clipboard_name(clipboard: ClipboardType) -> &'static str {
-    match clipboard {
-        ClipboardType::Clipboard => "clipboard",
-        ClipboardType::Selection => "primary selection",
-    }
+fn target_names(targets: &[Target]) -> String {
+    targets.iter().map(|target| target.name()).collect::<Vec<_>>().join(", ")
 }
 
 /// `n` things, spelled `a line break` for one.
@@ -314,7 +311,7 @@ mod tests {
         assert_eq!(paste("ls\u{f}").detail(), "A control character would act as keystrokes.");
 
         let read = ClipboardPrompt::new(Request::Read {
-            clipboard: ClipboardType::Clipboard,
+            source: "clipboard".into(),
             text: String::new(),
             reply: Arc::new(|text| text.to_owned()),
         });
@@ -324,12 +321,16 @@ mod tests {
         assert_eq!(read.choices(), ("Allow", "Deny"));
 
         let write = ClipboardPrompt::new(Request::Write {
-            clipboard: ClipboardType::Selection,
+            targets: vec![Target::Native(crate::terminal::term::ClipboardType::Selection)],
             text: String::from("token"),
         });
         assert_eq!(write.title(), "Let a program replace the primary selection?");
         assert_eq!(write.preview(), ["token"]);
-        assert_eq!(format!("{:?}", write.into_request()), "Write(Selection)", "no text in logs");
+        assert_eq!(
+            format!("{:?}", write.into_request()),
+            "Write([Native(Selection)])",
+            "no text in logs"
+        );
     }
 
     #[test]
@@ -369,7 +370,7 @@ mod tests {
         );
 
         let read = ClipboardPrompt::new(Request::Write {
-            clipboard: ClipboardType::Clipboard,
+            targets: vec![Target::Native(crate::terminal::term::ClipboardType::Clipboard)],
             text: String::from("x"),
         });
         assert_eq!(read.answer_for_key(&character("a"), "a", none), KeyAnswer::Answer(true));

@@ -267,6 +267,8 @@ pub trait ActionContext<T: EventListener> {
     fn touch_purpose(&mut self) -> &mut TouchPurpose;
     fn modifiers(&mut self) -> &mut Modifiers;
     fn scroll(&mut self, _scroll: Scroll) {}
+    fn shell_prompt_scroll(&mut self, _direction: Direction) {}
+    fn select_shell_output(&mut self) {}
     fn window(&mut self) -> &mut Window;
     fn display(&mut self) -> &mut Display;
     fn terminal(&self) -> &Term<T>;
@@ -445,6 +447,9 @@ impl<T: EventListener> Execute<T> for Action {
             Action::ScrollLineDown => ctx.scroll(Scroll::Delta(-1)),
             Action::ScrollToTop => ctx.scroll(Scroll::Top),
             Action::ScrollToBottom => ctx.scroll(Scroll::Bottom),
+            Action::ScrollToPreviousPrompt => ctx.shell_prompt_scroll(Direction::Left),
+            Action::ScrollToNextPrompt => ctx.shell_prompt_scroll(Direction::Right),
+            Action::SelectCommandOutput => ctx.select_shell_output(),
             Action::ExportScrollback => ctx.export_scrollback(),
             Action::ClearHistory => ctx.terminal_mut().clear_buffer(),
             Action::ClearLogNotice => ctx.pop_message(),

@@ -58,3 +58,14 @@ impl IndexMut<NamedColor> for Colors {
         &mut self.0[index as usize]
     }
 }
+
+/// Resolve a logical color index under the DEC screen reverse-video mode.
+pub(crate) fn palette_index(index: usize, reverse_video: bool) -> usize {
+    const FOREGROUND: usize = NamedColor::Foreground as usize;
+    const BACKGROUND: usize = NamedColor::Background as usize;
+    match (reverse_video, index) {
+        (true, FOREGROUND) => BACKGROUND,
+        (true, BACKGROUND) => FOREGROUND,
+        _ => index,
+    }
+}

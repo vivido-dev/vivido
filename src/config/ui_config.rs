@@ -13,8 +13,8 @@ use unicode_width::UnicodeWidthChar;
 use winit::keyboard::{Key, ModifiersState};
 
 use crate::SerdeReplace;
-use crate::terminal::term::Config as TermConfig;
 use crate::terminal::term::search::RegexSearch;
+use crate::terminal::term::{ColorScheme, Config as TermConfig};
 use crate::terminal::tty::{Options as PtyOptions, Shell};
 
 use crate::config::LOG_TARGET_CONFIG;
@@ -39,7 +39,7 @@ use crate::config::window::WindowConfig;
 
 /// Regex used for the default URL hint.
 #[rustfmt::skip]
-const URL_REGEX: &str = "(ipfs:|ipns:|magnet:|mailto:|gemini://|gopher://|https://|http://|news:|file:|git://|ssh:|ftp://)\
+const URL_REGEX: &str = "(ipfs:|ipns:|magnet:|mailto:|gemini://|gopher://|https://|http://|news:|file:|git://|ssh:|ftp://|\\.{1,2}/)\
                          [^\u{0000}-\u{001F}\u{007F}-\u{009F}<>\"\\s{-}\\^⟨⟩`\\\\]+";
 
 #[derive(Serialize, Default, Clone, Debug, PartialEq)]
@@ -127,6 +127,12 @@ impl UiConfig {
             scrolling_history: self.scrolling.history() as usize,
             default_cursor_style: self.cursor.style(),
             osc52: self.terminal.osc52.0,
+            answerback: self.terminal.answerback.clone(),
+            color_scheme: if self.colors.primary.background.brightness() < 0.5 {
+                ColorScheme::Dark
+            } else {
+                ColorScheme::Light
+            },
             semantic_escape_chars: self.selection.semantic_escape_chars.clone(),
             kitty_keyboard: true,
         }
@@ -275,20 +281,10 @@ impl Default for Hints {
         let regex = LazyRegex(Rc::new(RefCell::new(pattern)));
         let content = HintContent::new(Some(regex), true);
 
-        #[cfg(not(any(target_os = "macos", windows)))]
-        let action = HintAction::Command(Program::Just(String::from("xdg-open")));
-        #[cfg(target_os = "macos")]
-        let action = HintAction::Command(Program::Just(String::from("open")));
-        #[cfg(windows)]
-        let action = HintAction::Command(Program::WithArgs {
-            program: String::from("cmd"),
-            args: vec!["/c".to_string(), "start".to_string(), "".to_string()],
-        });
-
         Self {
             enabled: vec![Rc::new(Hint {
                 content,
-                action,
+                action: HintAction::Action(HintInternalAction::Open),
                 persist: false,
                 post_processing: true,
                 mouse: Some(HintMouse { enabled: true, mods: Default::default() }),
@@ -349,6 +345,8 @@ impl<'de> Deserialize<'de> for HintsAlphabet {
 /// Built-in actions for hint mode.
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub enum HintInternalAction {
+    /// Open a file or URL with the system handler.
+    Open,
     /// Copy the text to the clipboard.
     Copy,
     /// Write the text to the PTY/search.
@@ -730,7 +728,7 @@ impl_serde_replace!(KeyBindings);
 impl_config_deserialize_generic!(Delta<T> { x, y });
 impl_config_deserialize!(Hints { alphabet, enabled });
 impl_serde_replace!(HintsAlphabet);
-impl_config_deserialize_enum!(HintInternalAction { Copy, Paste, Select });
+impl_config_deserialize_enum!(HintInternalAction { Open, Copy, Paste, Select });
 impl_config_deserialize!(HintMouse { enabled, mods });
 impl_serde_replace!(Percentage);
 
@@ -756,6 +754,8 @@ mod tests {
             "news:some.news.portal",
             "file:///C:/Windows/",
             "file:/home/user/whatever",
+            "./report.txt",
+            "../build/report.txt",
             "git://github.com/user/repo.git",
             "ssh:git@github.com:user/repo.git",
             "ftp://ftp.example.org",

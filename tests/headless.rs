@@ -362,6 +362,16 @@ fn semantic_waits_follow_shell_integration_markers() {
     assert!(finished.contains(r#""exit_code":0"#), "finish wait: {finished}");
     assert!(finished.contains(r#""generation":1"#), "finish wait: {finished}");
 
+    let inspect: serde_json::Value =
+        serde_json::from_str(&session.msg(&["inspect"])).expect("inspect JSON");
+    let zones = inspect["shell_zones"].as_array().expect("shell zones");
+    assert!(zones.iter().any(|zone| zone["kind"] == "prompt"));
+    assert!(zones.iter().any(|zone| zone["kind"] == "output" && zone["exit_code"] == 0));
+    session.msg(&["key", "y", "--mods", "Ctrl,Shift", "--route", "ui"]);
+    let inspect: serde_json::Value =
+        serde_json::from_str(&session.msg(&["inspect"])).expect("inspect JSON");
+    assert!(!inspect["selection"].is_null(), "select command output: {inspect}");
+
     // A shell emitting no markers never resolves a semantic wait.
     let plain = Session::start("plain", &shell_program());
     let missing = plain.try_msg(&["wait", "prompt", "--timeout", "2s"]);
@@ -1084,6 +1094,38 @@ fn vivid_raster_apps_work_through_windows_conpty() {
             tracks["tracks"].as_array().unwrap().is_empty(),
             "{name} retained tracks after exit"
         );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "spawns processes and needs a wgpu adapter"]
+fn reverse_video_and_text_blink_are_visible_in_headless_frames() {
+    let program = [
+        "sh",
+        "-c",
+        r"printf '\033[?25l\033]10;#ffffff\007\033]11;#000000\007\033[?5h\033[5mBLINK\033[0m'; exec sleep 30",
+    ]
+    .map(str::to_owned);
+    let session = Session::start("text-blink", &program);
+    session.msg(&["wait", "text", "BLINK", "--timeout", "10s"]);
+    // No more PTY output arrives. A later frame comes from the text-blink timer.
+    session.msg(&["wait", "frame", "--timeout", "5s"]);
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut seen = [false; 2];
+    while !seen.iter().all(|&seen| seen) {
+        let path = PathBuf::from(session.msg(&["screenshot"]).trim());
+        let image = image::open(&path).expect("decode screenshot").into_rgb8();
+        fs::remove_file(path).expect("remove screenshot");
+
+        let (width, height) = image.dimensions();
+        assert_eq!(image.get_pixel(width / 2, height / 2).0, [255; 3]);
+        let has_glyph = (0..height / 4).any(|y| {
+            (0..width / 4).any(|x| image.get_pixel(x, y).0.iter().all(|&channel| channel < 96))
+        });
+        seen[usize::from(has_glyph)] = true;
+        assert!(Instant::now() < deadline, "only one blink phase was drawn: {seen:?}");
     }
 }
 

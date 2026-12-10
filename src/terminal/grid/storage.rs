@@ -1,11 +1,12 @@
 use std::cmp::max;
 use std::mem;
-use std::ops::{Index, IndexMut};
+use std::ops::{Index, IndexMut, Range};
 
 use serde::{Deserialize, Serialize};
 
 use super::Row;
-use crate::terminal::index::Line;
+use crate::terminal::grid::GridCell;
+use crate::terminal::index::{Column, Line};
 
 /// Maximum number of buffered lines outside of the grid for performance optimization.
 const MAX_CACHE_SIZE: usize = 256;
@@ -225,6 +226,16 @@ impl<T> Storage<T> {
         self.len = 0;
 
         buffer
+    }
+
+    /// Copy a column range between distinct rows, including their row-owned extras.
+    pub(crate) fn copy_columns(&mut self, source: Line, target: Line, columns: Range<Column>)
+    where
+        T: GridCell + Clone,
+    {
+        let indexes = [self.compute_index(source), self.compute_index(target)];
+        let [source, target] = self.inner.get_disjoint_mut(indexes).expect("distinct grid rows");
+        target.copy_columns_from(source, columns);
     }
 
     /// Compute actual index in underlying storage given the requested index.

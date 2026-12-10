@@ -13,9 +13,9 @@ use crate::terminal::vvte::ansi::{Color, Hyperlink as VteHyperlink};
 
 bitflags! {
     /// Styling and grid-occupancy flags attached to a terminal cell.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
     #[derive(Serialize, Deserialize)]
-    pub struct Flags: u16 {
+    pub struct Flags: u32 {
         /// Exchange cell foreground and background.
         const INVERSE                   = 0b0000_0000_0000_0001;
         /// Render with bold weight.
@@ -50,6 +50,14 @@ bitflags! {
         const DOTTED_UNDERLINE          = 0b0010_0000_0000_0000;
         /// Draw a dashed underline.
         const DASHED_UNDERLINE          = 0b0100_0000_0000_0000;
+        /// Preserve the cell during DEC selective erasure.
+        const PROTECTED                = 0b1000_0000_0000_0000;
+        /// Blink the cell's text at the slow rate.
+        const BLINK_SLOW                = 1 << 16;
+        /// Blink the cell's text at the rapid rate.
+        const BLINK_RAPID               = 1 << 17;
+        /// Both text blink attributes.
+        const BLINK                     = Self::BLINK_SLOW.bits() | Self::BLINK_RAPID.bits();
         /// All supported underline styles.
         const ALL_UNDERLINES            = Self::UNDERLINE.bits() | Self::DOUBLE_UNDERLINE.bits()
                                         | Self::UNDERCURL.bits() | Self::DOTTED_UNDERLINE.bits()

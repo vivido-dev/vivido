@@ -13,7 +13,7 @@ use crate::terminal::selection::SelectionRange;
 use crate::terminal::term::cell::{Cell, Flags, Hyperlink};
 use crate::terminal::term::search::{Match, RegexSearch};
 use crate::terminal::term::style::Style;
-use crate::terminal::term::{self, Term};
+use crate::terminal::term::{self, Term, TermMode};
 use crate::terminal::vvte::ansi::{Color, CursorShape, NamedColor};
 
 use crate::config::UiConfig;
@@ -33,6 +33,13 @@ pub(super) struct SnapshotCell {
     zerowidth: Option<SmallVec<[char; 4]>>,
 }
 
+/// Reusable viewport cells and the blink rates visible in them.
+#[derive(Default)]
+pub(super) struct SnapshotCells {
+    cells: Vec<SnapshotCell>,
+    blink: Flags,
+}
+
 /// Owned metadata accompanying a reusable viewport cell snapshot.
 pub(super) struct Snapshot {
     selection: Option<SelectionRange>,
@@ -40,24 +47,40 @@ pub(super) struct Snapshot {
     display_offset: usize,
     colors: term::color::Colors,
     focused: bool,
+    reverse_video: bool,
+    pub(super) blink: Flags,
     search: Option<HintMatches<'static>>,
 }
 
 impl Snapshot {
     pub(super) fn capture<T: EventListener>(
         term: &Term<T>,
-        cells: &mut Vec<SnapshotCell>,
+        snapshot: &mut SnapshotCells,
         refresh: bool,
         search: &mut SearchState,
         hints: &mut HintState,
     ) -> Self {
         let content = term.renderable_content();
-        if refresh || cells.len() != term.screen_lines() * term.columns() {
-            cells.clear();
-            cells.extend(content.display_iter.map(|cell| SnapshotCell {
-                cell: Indexed { point: cell.point, cell: cell.cell.clone() },
-                style: term.style(cell.cell).clone(),
-                zerowidth: term.zerowidth(cell.point).map(SmallVec::from_slice),
+        if refresh || snapshot.cells.len() != term.screen_lines() * term.columns() {
+            snapshot.cells.clear();
+            snapshot.blink = Flags::empty();
+            snapshot.cells.extend(content.display_iter.map(|cell| {
+                let style = term.style(cell.cell).clone();
+                let zerowidth = term.zerowidth(cell.point).map(SmallVec::from_slice);
+                if style.attrs.intersects(Flags::BLINK)
+                    && !style.attrs.contains(Flags::HIDDEN)
+                    && !cell.cell.has_layout(Flags::WIDE_CHAR_SPACER)
+                    && (cell.cell.c() != ' '
+                        || zerowidth.is_some()
+                        || style.attrs.intersects(Flags::ALL_UNDERLINES | Flags::STRIKEOUT))
+                {
+                    snapshot.blink |= style.attrs & Flags::BLINK;
+                }
+                SnapshotCell {
+                    cell: Indexed { point: cell.point, cell: cell.cell.clone() },
+                    style,
+                    zerowidth,
+                }
             }));
         }
         if hints.active() {
@@ -69,6 +92,8 @@ impl Snapshot {
             display_offset: content.display_offset,
             colors: *content.colors,
             focused: term.is_focused,
+            reverse_video: term.mode().contains(TermMode::REVERSE_VIDEO),
+            blink: snapshot.blink,
             search: search.dfas().map(|dfas| HintMatches::visible_regex_matches(term, dfas)),
         }
     }
@@ -90,6 +115,7 @@ pub struct RenderableContent<'a> {
     colors: &'a List,
     focused_match: Option<&'a Match>,
     size: &'a SizeInfo,
+    hidden_blink: Flags,
 }
 
 impl<'a> RenderableContent<'a> {
@@ -153,7 +179,7 @@ impl<'a> RenderableContent<'a> {
             size: &display.size_info,
             cursor: RenderableCursor::new_hidden(),
             terminal_content,
-            cells: &mut display.snapshot_cells,
+            cells: &mut display.snapshot_cells.cells,
             cell_index: 0,
             focused_match,
             cursor_shape,
@@ -161,6 +187,7 @@ impl<'a> RenderableContent<'a> {
             search,
             config,
             hint,
+            hidden_blink: display.text_blink.hidden,
         }
     }
 
@@ -179,7 +206,21 @@ impl<'a> RenderableContent<'a> {
 
     /// Get the RGB value for a color index.
     pub fn color(&self, color: usize) -> Rgb {
-        self.terminal_content.colors[color].map(Rgb).unwrap_or(self.colors[color])
+        let index = term::color::palette_index(color, self.terminal_content.reverse_video);
+        self.terminal_content.colors[index].map(Rgb).unwrap_or_else(|| {
+            if self.terminal_content.reverse_video {
+                let primary = &self.config.colors.primary;
+                if index == NamedColor::BrightForeground as usize
+                    && primary.bright_foreground.is_none()
+                {
+                    return self.color(NamedColor::Foreground as usize);
+                }
+                if index == NamedColor::DimForeground as usize && primary.dim_foreground.is_none() {
+                    return self.color(NamedColor::Foreground as usize) * DIM_FACTOR;
+                }
+            }
+            self.colors[index]
+        })
     }
 
     /// Return the visible terminal selection range, if any.
@@ -205,8 +246,8 @@ impl<'a> RenderableContent<'a> {
 
         // Invert cursor color with insufficient contrast to prevent invisible cursors.
         if insufficient_contrast {
-            cursor_color = self.config.colors.primary.foreground;
-            text_color = self.config.colors.primary.background;
+            cursor_color = self.color(NamedColor::Foreground as usize);
+            text_color = self.color(NamedColor::Background as usize);
         }
 
         let width = if cell.flags.contains(Flags::WIDE_CHAR) {
@@ -386,6 +427,10 @@ impl RenderableCell {
         // A placeholder cell stands for part of an image; its character and the combining marks
         // that carry coordinates are data, not text to draw.
         let placeholder = character == PLACEHOLDER;
+        if style.attrs.intersects(content.hidden_blink) {
+            flags.insert(Flags::HIDDEN);
+            flags.remove(Flags::ALL_UNDERLINES | Flags::STRIKEOUT);
+        }
         if placeholder {
             character = ' ';
         }
@@ -679,22 +724,22 @@ mod snapshot_tests {
         let mut term = Term::new(Config::default(), &TermSize::new(8, 3), VoidListener);
         let mut parser = Processor::new();
         term.advance(&mut parser, "a\u{301}界".as_bytes());
-        let mut cells = Vec::new();
+        let mut cells = SnapshotCells::default();
         let mut search = SearchState::default();
         let mut hints = HintState::new("asdf");
         let snapshot = Snapshot::capture(&term, &mut cells, true, &mut search, &mut hints);
         let cursor = snapshot.cursor;
-        let capacity = cells.capacity();
+        let capacity = cells.cells.capacity();
         term.input('z');
         term.goto(0, 0);
         term.input('x');
-        assert_eq!(cells[0].cell.c(), 'a');
-        assert_eq!(cells[0].zerowidth.as_deref(), Some(['\u{301}'].as_slice()));
+        assert_eq!(cells.cells[0].cell.c(), 'a');
+        assert_eq!(cells.cells[0].zerowidth.as_deref(), Some(['\u{301}'].as_slice()));
         assert_eq!(snapshot.cursor, cursor);
         Snapshot::capture(&term, &mut cells, false, &mut search, &mut hints);
-        assert_eq!(cells[0].cell.c(), 'a', "an undamaged viewport reuses its owned cells");
+        assert_eq!(cells.cells[0].cell.c(), 'a', "an undamaged viewport reuses its owned cells");
         Snapshot::capture(&term, &mut cells, true, &mut search, &mut hints);
-        assert_eq!(cells[0].cell.c(), 'x');
-        assert_eq!(cells.capacity(), capacity);
+        assert_eq!(cells.cells[0].cell.c(), 'x');
+        assert_eq!(cells.cells.capacity(), capacity);
     }
 }

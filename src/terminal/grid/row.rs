@@ -303,6 +303,28 @@ impl<T: GridCell> Row<T> {
         }
     }
 
+    /// Copy cells from another row and re-intern their row-owned contents.
+    pub(crate) fn copy_columns_from(&mut self, source: &Self, columns: Range<Column>)
+    where
+        T: Clone,
+    {
+        self[columns.clone()].clone_from_slice(&source[columns.clone()]);
+        if source.extras.is_empty() {
+            return;
+        }
+
+        // Clear the copied source IDs before update_extra can compact the destination's IDs.
+        for cell in &mut self[columns.clone()] {
+            cell.set_extra(ExtraId::NONE);
+        }
+        for col in columns.start.0..columns.end.0 {
+            let col = Column(col);
+            if let Some(extra) = source.extras.get(source[col].extra()) {
+                self.update_extra(col, |target| target.clone_from(extra));
+            }
+        }
+    }
+
     /// Move every cell's extra content into `gathered`, pointing the cells at it there.
     ///
     /// Used while resize moves cells between rows; [`Row::import_extras`] reverses it.

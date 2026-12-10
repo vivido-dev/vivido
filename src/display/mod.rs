@@ -420,7 +420,8 @@ pub struct Display {
     cached_scene_frames: u64,
     #[cfg(feature = "perf")]
     perf_last_frame: Option<Instant>,
-    snapshot_cells: Vec<content::SnapshotCell>,
+    snapshot_cells: content::SnapshotCells,
+    text_blink: TextBlink,
     text_system: TextSystem,
     meter: Meter,
 }
@@ -745,7 +746,8 @@ impl Display {
             cached_scene_frames: 0,
             #[cfg(feature = "perf")]
             perf_last_frame: None,
-            snapshot_cells: Vec::new(),
+            snapshot_cells: content::SnapshotCells::default(),
+            text_blink: TextBlink::default(),
             text_system,
             meter: Default::default(),
         })
@@ -968,6 +970,7 @@ impl Display {
         drop(terminal);
         #[cfg(feature = "perf")]
         drop(snapshot_time);
+        self.update_text_blink(snapshot.blink, scheduler);
         let prepared_media =
             self.scene_renderer.prepare_media(&size_info, early_display_offset, &self.kitty_frame);
         let media_generation = prepared_media.as_ref().map_or(0, |media| media.image_generation);
@@ -1387,6 +1390,33 @@ impl Display {
             cell.bg_alpha,
         );
         paint_rect(scene, &rect);
+    }
+
+    fn update_text_blink(&mut self, visible: Flags, scheduler: &mut Scheduler) {
+        let timer = TimerId::new(Topic::BlinkText, self.window.id());
+        if visible.is_empty() && self.text_blink.started.is_none() {
+            return;
+        }
+
+        let old_hidden = self.text_blink.hidden;
+        let rates_changed = self.text_blink.visible != visible;
+        let next = self.text_blink.update(visible, Instant::now());
+        if old_hidden != self.text_blink.hidden {
+            self.damage_tracker.frame().mark_fully_damaged();
+        }
+        if rates_changed {
+            scheduler.unschedule(timer);
+        }
+        if let Some(delay) = next
+            && !scheduler.scheduled(timer)
+        {
+            scheduler.schedule(
+                Event::new(EventType::BlinkText, self.window.id()),
+                delay,
+                false,
+                timer,
+            );
+        }
     }
 
     fn paint_cell_text(
@@ -2527,6 +2557,57 @@ fn terminal_cell_for_byte(
 ) -> Option<&TerminalShapingCell> {
     let index = cells.partition_point(|cell| cell.text.end <= byte_index);
     cells.get(index).filter(|cell| cell.text.contains(&byte_index))
+}
+
+/// Blink timing shared by all visible text cells in one pane.
+#[derive(Default)]
+struct TextBlink {
+    started: Option<Instant>,
+    visible: Flags,
+    hidden: Flags,
+}
+
+impl TextBlink {
+    fn update(&mut self, visible: Flags, now: Instant) -> Option<Duration> {
+        // Two half-periods make one blink cycle: 60 slow or 187.5 rapid cycles per minute.
+        const SLOW_HALF_MS: u128 = 500;
+        const RAPID_HALF_MS: u128 = 160;
+        self.visible = visible;
+        self.hidden = Flags::empty();
+        if visible.is_empty() {
+            self.started = None;
+            return None;
+        }
+
+        let elapsed = now.duration_since(*self.started.get_or_insert(now));
+        let elapsed_ms = elapsed.as_millis();
+        let mut next = u128::MAX;
+        for (flag, half_ms) in
+            [(Flags::BLINK_SLOW, SLOW_HALF_MS), (Flags::BLINK_RAPID, RAPID_HALF_MS)]
+        {
+            if visible.contains(flag) {
+                self.hidden.set(flag, !(elapsed_ms / half_ms).is_multiple_of(2));
+                next = next.min(half_ms - elapsed_ms % half_ms);
+            }
+        }
+        u64::try_from(next).ok().map(Duration::from_millis)
+    }
+}
+
+#[test]
+fn text_blink_has_distinct_rates_and_stops_with_an_empty_viewport() {
+    let mut blink = TextBlink::default();
+    let start = Instant::now();
+    assert_eq!(blink.update(Flags::BLINK, start), Some(Duration::from_millis(160)));
+    assert_eq!(blink.hidden, Flags::empty());
+    blink.update(Flags::BLINK, start + Duration::from_millis(170));
+    assert_eq!(blink.hidden, Flags::BLINK_RAPID);
+    blink.update(Flags::BLINK, start + Duration::from_millis(370));
+    assert_eq!(blink.hidden, Flags::empty());
+    blink.update(Flags::BLINK, start + Duration::from_millis(510));
+    assert_eq!(blink.hidden, Flags::BLINK);
+    assert_eq!(blink.update(Flags::empty(), start + Duration::from_secs(1)), None);
+    assert_eq!(blink.hidden, Flags::empty());
 }
 
 /// Split prepared terminal cells into independent cells and compatible multi-cell shaping runs.

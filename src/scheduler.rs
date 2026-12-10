@@ -26,6 +26,7 @@ pub enum Topic {
     SelectionScrolling,
     DelayedSearch,
     BlinkCursor,
+    BlinkText,
     BlinkTimeout,
     Frame,
     RendererRecovery,

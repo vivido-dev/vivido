@@ -1280,6 +1280,24 @@ impl State {
         bytes: &[u8],
         #[cfg(any(unix, windows))] transcript: &Arc<Mutex<Transcript>>,
     ) -> usize {
+        let mut processed = 0;
+        terminal.unwrap_pty(bytes, |terminal, bytes| {
+            processed += self.advance_unwrapped(
+                terminal,
+                bytes,
+                #[cfg(any(unix, windows))]
+                transcript,
+            );
+        });
+        processed
+    }
+
+    fn advance_unwrapped<T: EventListener>(
+        &mut self,
+        terminal: &mut Term<T>,
+        bytes: &[u8],
+        #[cfg(any(unix, windows))] transcript: &Arc<Mutex<Transcript>>,
+    ) -> usize {
         for message in self.osc_notifications.advance(bytes) {
             match message {
                 OscMessage::Notification(notification) => {
@@ -1288,9 +1306,9 @@ impl State {
                 OscMessage::WorkingDirectory(report) => {
                     terminal.working_directory_report(report);
                 },
-                OscMessage::ShellIntegration(marker) => {
-                    terminal.shell_integration_report(marker);
-                },
+                // The ANSI dispatch records these in stream order, at their cursor positions.
+                #[cfg(test)]
+                OscMessage::ShellIntegration(_) => (),
                 OscMessage::Progress(report) => {
                     terminal.progress_report(report);
                 },
@@ -1315,13 +1333,13 @@ impl State {
                         None => (start, end),
                     });
                 }
-                terminal.advance(parser, bytes);
+                terminal.advance_unwrapped(parser, bytes);
             },
             VividChunk::Marker { raw, marker, pass_to_terminal: _pass_to_terminal } => {
                 processed += raw.len();
                 #[cfg(not(windows))]
                 if _pass_to_terminal {
-                    terminal.advance(parser, raw);
+                    terminal.advance_unwrapped(parser, raw);
                 }
                 terminal.vivid_marker(marker.to_owned());
             },
@@ -1330,7 +1348,7 @@ impl State {
             // announcing it as output would wake the UI for bytes that show nothing.
             VividChunk::Graphics(bytes) => {
                 processed += bytes.len();
-                terminal.advance(parser, bytes);
+                terminal.advance_unwrapped(parser, bytes);
             },
         });
         self.vivid_markers = scanner;
@@ -1751,6 +1769,23 @@ mod graphics_tests {
             chunk("q=2,m=1", &data[4096..8192]),
             chunk("q=2,m=0", &data[8192..]),
         ]
+    }
+
+    #[test]
+    fn wrapped_graphics_follow_the_normal_parser_and_transcript_path() {
+        let input = [
+            b"before ".as_slice(),
+            &crate::terminal::tmux::wrap(b"\x1b_Ga=T,f=24,s=1,v=1,C=1,q=2;AAAA\x1b\\"),
+            b"after",
+        ]
+        .concat();
+        for split in 0..=input.len() {
+            let mut pipeline = pipeline();
+            read(&mut pipeline, &input[..split]);
+            read(&mut pipeline, &input[split..]);
+            assert_eq!(pipeline.0.graphics().store().placements().len(), 1, "split={split}");
+            assert_eq!(pipeline.2.lock().unwrap().range(0, 64).unwrap(), b"before after");
+        }
     }
 
     #[test]

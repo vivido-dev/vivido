@@ -20,14 +20,11 @@ pointer shape such as `progress` during long operations.
   resynchronization, and a nested-`vte` top-level confirmation; duplicating it would be
   strictly worse. The scanner is observe-only — bytes still reach `vte`, which swallows
   OSC 7 harmlessly.
-- **Host validation.** A report is accepted only when its host is empty, `localhost`
-  (ASCII case-insensitive), or this machine's hostname (case-insensitive; `gethostname` on
-  Unix, `COMPUTERNAME` on Windows, cached for the process lifetime). Reports naming another
-  host — a shell behind `vvssh` or plain `ssh` — are ignored so a remote path never becomes a
-  local spawn directory.
-- **URL shape.** `file://` scheme only (exact lowercase), host split at the first `/` after
-  the prefix, path percent-decoded with `percent-encoding` (already in the dependency graph
-  through winit) and rejected unless it decodes to control-free UTF-8.
+- **Host validation.** Reports retain their URI host. An empty host, `localhost`, or this
+  machine's hostname (ASCII case-insensitive) identifies a directory eligible for local launches.
+  Other hosts identify the remote shell's directory namespace for UI labels and IPC automation.
+- **URL shape.** The `file://` scheme is matched case-insensitively. The path starts at the
+  first slash after the authority and is percent-decoded to control-free UTF-8.
 - **Cursor precedence.** One shared resolver decides the visible pointer:
   message bar → highlighted hint → application OSC 22 shape → mouse-report arrow (`Default`)
   → `Text`. The application shape outranks the mouse-report arrow because the primary OSC 22
@@ -36,9 +33,8 @@ pointer shape such as `progress` during long operations.
   stores the re-exported form and stays winit-free.
 - **Reset.** `RIS` clears both states; it also emits `MouseCursorDirty` now, fixing a
   pre-existing staleness where resetting mouse-report modes never refreshed the pointer.
-- **Events.** An accepted, changed OSC 7 report emits `Event::WorkingDirectory`, which the
-  event processor forwards to IPC subscribers as `directory_changed`. The working directory
-  itself is polled from `Term` by the consumers below, so the event carries no window state.
+- **Events.** A changed OSC 7 report emits `Event::WorkingDirectory`. IPC forwards it as
+  `directory_changed` with the host and path.
 
 ## Consumers
 
@@ -51,16 +47,12 @@ pointer shape such as `progress` during long operations.
   WSL paths such as `/home/dev/project` that Windows cannot use as native launch directories.
   Vivida refreshes automatic tab labels from this value as directory reports arrive.
 
-- `WindowContext::current_directory` (IPC `inspect`'s `current_directory`) prefers the OSC 7
-  path and falls back to the foreground-process probe. `automation_inspect` reads the value
-  through its already-held terminal lock — the terminal mutex is not reentrant.
-- New windows inherit the OSC 7 directory before falling back to the probe; this is the
-  first working-directory source on Windows.
-- Hint- and bell-launched commands (`spawn_daemon`) keep the probe: that pre-`exec` path has
-  no terminal access, and locally the two sources agree.
-
-Out of scope: resolving relative paths for hints or hyperlinks against the reported
-directory.
+- IPC `inspect` exposes the reported host, path, and locality in `reported_directory`.
+  The `current_directory` field shows the reported path and falls back to the foreground-process
+  probe when the shell has yet to report one.
+- New windows inherit a usable local OSC 7 directory before falling back to the probe.
+- Relative file hyperlinks, `file:` hints, and `./` or `../` paths resolve against a usable local OSC 7 directory.
+  File hints that would require resolving a foreign host's path are skipped.
 
 ## Verification
 
@@ -75,4 +67,5 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 Manual smoke: `printf '\e]22;progress\a'` / `printf '\e]22;text\a'`;
 `printf '\e]7;file://%s%s\a' "$HOST" "$PWD"` then IPC `inspect` → `current_directory` (a
-subscribed client sees `directory_changed`); a `vvssh` session's reports are ignored.
+subscribed client sees `directory_changed`). A `vvssh` report appears in `reported_directory` with
+`local: false`.

@@ -40,6 +40,7 @@ pub enum OscNotification {
 pub(crate) enum OscMessage {
     Notification(OscNotification),
     WorkingDirectory(OscWorkingDirectory),
+    #[cfg(test)]
     ShellIntegration(ShellIntegrationMarker),
     Progress(ProgressReport),
 }
@@ -324,12 +325,12 @@ impl OscCapture {
 /// This mirrors the prefixes [`parse_osc`] accepts, so discarding a body that fails it cannot
 /// suppress a message that would otherwise have been produced.
 fn may_be_captured(prefix: &[u8]) -> bool {
-    [b"7;".as_slice(), b"9;".as_slice(), b"99;".as_slice(), b"133;".as_slice()].iter().any(
-        |candidate| {
-            let shared = prefix.len().min(candidate.len());
-            prefix[..shared] == candidate[..shared]
-        },
-    )
+    let prefixes: &[&[u8]] =
+        if cfg!(test) { &[b"7;", b"9;", b"99;", b"133;"] } else { &[b"7;", b"9;", b"99;"] };
+    prefixes.iter().any(|candidate| {
+        let shared = prefix.len().min(candidate.len());
+        prefix[..shared] == candidate[..shared]
+    })
 }
 
 fn parse_osc(raw: &[u8]) -> Option<OscMessage> {
@@ -345,6 +346,7 @@ fn parse_osc(raw: &[u8]) -> Option<OscMessage> {
         return parse_legacy(message).map(OscNotification::Legacy).map(OscMessage::Notification);
     }
 
+    #[cfg(test)]
     if let Some(marker) = raw.strip_prefix(b"133;") {
         return parse_shell_integration(marker).map(OscMessage::ShellIntegration);
     }
@@ -387,11 +389,16 @@ fn parse_progress(report: &[u8]) -> Option<ProgressReport> {
 /// Only the single-letter markers of the semantic-prompts proposal that move the shell lifecycle
 /// are recognized; anything else — `L` fresh-line, an unknown letter, or a bare terminator with
 /// no marker — is not shell integration and yields no message.
+#[cfg(test)]
 fn parse_shell_integration(marker: &[u8]) -> Option<ShellIntegrationMarker> {
-    let (kind, payload) = match marker.iter().position(|&byte| byte == b';') {
-        Some(separator) => (&marker[..separator], Some(&marker[separator + 1..])),
-        None => (marker, None),
-    };
+    let mut fields = marker.split(|&byte| byte == b';');
+    shell_integration_marker(fields.next()?, fields.next())
+}
+
+pub(crate) fn shell_integration_marker(
+    kind: &[u8],
+    argument: Option<&[u8]>,
+) -> Option<ShellIntegrationMarker> {
     match kind {
         b"A" | b"N" | b"P" => Some(ShellIntegrationMarker::PromptStart),
         b"B" | b"I" => Some(ShellIntegrationMarker::InputStart),
@@ -399,9 +406,7 @@ fn parse_shell_integration(marker: &[u8]) -> Option<ShellIntegrationMarker> {
         b"D" => {
             // The exit code is the first field; options may follow it (`D;0;aid=7`) or stand in
             // for it (`D;aid=7`).
-            let field = payload
-                .and_then(|payload| payload.split(|&byte| byte == b';').next())
-                .filter(|field| !field.is_empty() && !field.contains(&b'='));
+            let field = argument.filter(|field| !field.is_empty() && !field.contains(&b'='));
             let exit_code = match field {
                 Some(field) => {
                     // A non-numeric code is malformed, not a finish without a code: a garbage
@@ -421,25 +426,47 @@ fn parse_shell_integration(marker: &[u8]) -> Option<ShellIntegrationMarker> {
 /// Only the `file` scheme is accepted. The host ends at the first `/` after the prefix — an
 /// empty one for `file:///path` — and a report without any `/` names no directory. The path is
 /// percent-decoded and must decode to control-free UTF-8.
-fn parse_working_directory(url: &[u8]) -> Option<OscWorkingDirectory> {
+pub(crate) fn parse_working_directory(url: &[u8]) -> Option<OscWorkingDirectory> {
     if !is_escape_safe(url) {
         return None;
     }
 
-    let rest = url.strip_prefix(b"file://")?;
+    let (scheme, rest) = url.split_at_checked(b"file://".len())?;
+    if !scheme.eq_ignore_ascii_case(b"file://") {
+        return None;
+    }
     let separator = rest.iter().position(|&byte| byte == b'/')?;
-    let (host, encoded_path) = (&rest[..separator], &rest[separator..]);
-
-    let host = std::str::from_utf8(host).ok()?.to_owned();
-    let path = percent_encoding::percent_decode_str(std::str::from_utf8(encoded_path).ok()?)
-        .decode_utf8()
-        .ok()?
-        .to_string();
-    if path.chars().any(is_control) {
+    let host = std::str::from_utf8(&rest[..separator]).ok()?;
+    let valid_host =
+        host.bytes().all(|byte| byte.is_ascii_alphanumeric() || b".-_".contains(&byte))
+            || host
+                .strip_prefix('[')
+                .and_then(|host| host.strip_suffix(']'))
+                .is_some_and(|host| host.parse::<std::net::Ipv6Addr>().is_ok());
+    if !valid_host {
         return None;
     }
 
-    Some(OscWorkingDirectory { host, path })
+    let path = decode_file_path(std::str::from_utf8(&rest[separator..]).ok()?)?;
+    Some(OscWorkingDirectory { host: host.to_ascii_lowercase(), path })
+}
+
+/// Decode a file URI path, rejecting malformed percent escapes and controls.
+pub(crate) fn decode_file_path(encoded: &str) -> Option<String> {
+    let mut bytes = encoded.as_bytes().iter().copied();
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b'?' | b'#' => return None,
+            b'%' if !bytes.next().is_some_and(|b| b.is_ascii_hexdigit())
+                || !bytes.next().is_some_and(|b| b.is_ascii_hexdigit()) =>
+            {
+                return None;
+            },
+            _ => (),
+        }
+    }
+    let path = percent_encoding::percent_decode_str(encoded).decode_utf8().ok()?;
+    (!path.chars().any(is_control)).then(|| path.into_owned())
 }
 
 fn parse_legacy(message: &[u8]) -> Option<String> {

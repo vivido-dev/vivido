@@ -151,6 +151,15 @@ pub enum Action {
     /// Scroll all the way to the bottom.
     ScrollToBottom,
 
+    /// Navigate to the previous shell prompt in scrollback.
+    ScrollToPreviousPrompt,
+
+    /// Navigate to the next shell prompt in scrollback.
+    ScrollToNextPrompt,
+
+    /// Select one shell command's output in the viewport.
+    SelectCommandOutput,
+
     /// Clear scrollback and the viewport, keeping the current input line at the top.
     ClearHistory,
 
@@ -365,6 +374,9 @@ pub fn default_key_bindings() -> Vec<KeyBinding> {
         End,       ModifiersState::SHIFT, ~BindingMode::ALT_SCREEN; Action::ScrollToBottom;
         PageUp,    ModifiersState::SHIFT, ~BindingMode::ALT_SCREEN; Action::ScrollPageUp;
         PageDown,  ModifiersState::SHIFT, ~BindingMode::ALT_SCREEN; Action::ScrollPageDown;
+        PageUp,   ModifiersState::CONTROL | ModifiersState::SHIFT, ~BindingMode::ALT_SCREEN, ~BindingMode::SEARCH; Action::ScrollToPreviousPrompt;
+        PageDown, ModifiersState::CONTROL | ModifiersState::SHIFT, ~BindingMode::ALT_SCREEN, ~BindingMode::SEARCH; Action::ScrollToNextPrompt;
+        "y",      ModifiersState::CONTROL | ModifiersState::SHIFT, ~BindingMode::ALT_SCREEN, ~BindingMode::SEARCH; Action::SelectCommandOutput;
         // App cursor mode.
         Home,       +BindingMode::APP_CURSOR, ~BindingMode::SEARCH; Action::Esc("\x1bOH".into());
         End,        +BindingMode::APP_CURSOR, ~BindingMode::SEARCH; Action::Esc("\x1bOF".into());
@@ -1123,6 +1135,9 @@ impl_config_deserialize_enum!(Action {
     ScrollLineDown,
     ScrollToTop,
     ScrollToBottom,
+    ScrollToPreviousPrompt,
+    ScrollToNextPrompt,
+    SelectCommandOutput,
     ClearHistory,
     ExportScrollback,
     Hide,

@@ -63,6 +63,9 @@ pub struct Cursor<T> {
     /// Currently configured graphic character sets.
     pub charsets: Charsets,
 
+    /// Character set invoked for the next graphic character.
+    pub single_shift: Option<CharsetIndex>,
+
     /// Tracks if the next call to input will need to first handle wrapping.
     ///
     /// This is true after the last column is set with the input function. Any function that
@@ -393,6 +396,14 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
         positions
     }
 
+    /// Copy a column range between two distinct visible rows.
+    pub(crate) fn copy_columns(&mut self, source: Line, target: Line, columns: Range<Column>)
+    where
+        T: Clone,
+    {
+        self.raw.copy_columns(source, target, columns);
+    }
+
     /// Completely reset the grid state.
     pub fn reset<D>(&mut self)
     where
@@ -498,6 +509,7 @@ impl<T> Grid<T> {
             template: f(&cursor.template),
             erase: f(&cursor.erase),
             charsets: cursor.charsets,
+            single_shift: cursor.single_shift,
             input_needs_wrap: cursor.input_needs_wrap,
         };
         let (current, saved) = (cursor(self.cursor), cursor(self.saved_cursor));

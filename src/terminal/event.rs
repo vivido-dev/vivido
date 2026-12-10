@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::client_fault::ClientFault;
 use crate::osc_notification::OscNotification;
 use crate::terminal::event_loop::EventLoopSendError;
-use crate::terminal::term::ClipboardType;
+use crate::terminal::osc52::Targets as Osc52Targets;
 use crate::terminal::vvte::ansi::Rgb;
 
 /// Terminal event.
@@ -24,8 +24,13 @@ pub enum Event {
     /// Reset to the default window title.
     ResetTitle,
 
-    /// Local working directory reported with OSC 7.
-    WorkingDirectory(String),
+    /// Working directory reported with OSC 7.
+    WorkingDirectory {
+        /// Shell host in the URI.
+        host: String,
+        /// Decoded absolute path in the shell's namespace.
+        path: String,
+    },
 
     /// Shell-lifecycle marker reported with OSC 133.
     ShellIntegration(crate::osc_notification::ShellIntegrationMarker),
@@ -34,13 +39,13 @@ pub enum Event {
     Progress(crate::osc_notification::ProgressReport),
 
     /// Request to store a text string in the clipboard.
-    ClipboardStore(ClipboardType, String),
+    ClipboardStore(Osc52Targets, String),
 
     /// Request to write the contents of the clipboard to the PTY.
     ///
     /// The attached function is a formatter which will correctly transform the clipboard content
     /// into the expected escape sequence format.
-    ClipboardLoad(ClipboardType, Arc<dyn Fn(&str) -> String + Sync + Send + 'static>),
+    ClipboardLoad(Osc52Targets, Arc<dyn Fn(&str) -> String + Sync + Send + 'static>),
 
     /// Request to write the RGB value of a color to the PTY.
     ///
@@ -140,13 +145,13 @@ pub enum Event {
 impl Debug for Event {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Event::ClipboardStore(ty, text) => write!(f, "ClipboardStore({ty:?}, {text})"),
+            Event::ClipboardStore(targets, _) => write!(f, "ClipboardStore({targets:?})"),
             Event::ClipboardLoad(ty, _) => write!(f, "ClipboardLoad({ty:?})"),
             Event::TextAreaSizeRequest(_) => write!(f, "TextAreaSizeRequest"),
             Event::ColorRequest(index, _) => write!(f, "ColorRequest({index})"),
             Event::PtyWrite(text) => write!(f, "PtyWrite({text})"),
             Event::Title(title) => write!(f, "Title({title})"),
-            Event::WorkingDirectory(path) => write!(f, "WorkingDirectory({path})"),
+            Event::WorkingDirectory { .. } => f.write_str("WorkingDirectory"),
             Event::ShellIntegration(marker) => write!(f, "ShellIntegration({marker:?})"),
             Event::Progress(report) => write!(f, "Progress({report:?})"),
             Event::CursorBlinkingChange => write!(f, "CursorBlinkingChange"),

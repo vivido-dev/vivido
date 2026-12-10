@@ -16,15 +16,14 @@ use crate::terminal::vvte::ansi::{Color, NamedColor};
 
 /// Colors, styling attributes and link shared by every cell drawn with the same state.
 ///
-/// Everything but the hyperlink comes from SGR; the hyperlink is OSC 8 state, which SGR resets
-/// leave alone.
+/// Hyperlink and DECSCA protection state survive SGR resets.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Style {
     /// Foreground color.
     pub fg: Color,
     /// Background color.
     pub bg: Color,
-    /// Styling attributes; never contains [`Flags::LAYOUT`] bits.
+    /// Styling and protection flags; never contains [`Flags::LAYOUT`] bits.
     pub attrs: Flags,
     /// Underline color, when it differs from the foreground.
     pub underline_color: Option<Color>,
@@ -46,13 +45,15 @@ impl Default for Style {
 }
 
 impl Style {
-    /// Whether a blank cell drawn in this style looks different from an unstyled one.
+    /// Whether a blank cell has appearance or protection that must be retained.
     ///
     /// Grid code uses this to tell empty cells from content without the table.
     fn shows_on_blank(&self) -> bool {
         self.bg != Color::Named(NamedColor::Background)
             || self.fg != Color::Named(NamedColor::Foreground)
-            || self.attrs.intersects(Flags::INVERSE | Flags::ALL_UNDERLINES | Flags::STRIKEOUT)
+            || self.attrs.intersects(
+                Flags::INVERSE | Flags::ALL_UNDERLINES | Flags::STRIKEOUT | Flags::PROTECTED,
+            )
     }
 
     /// A hashable encoding of this style for interning, given its hyperlink's number.
@@ -75,7 +76,7 @@ impl Style {
 struct StyleKey {
     fg: u32,
     bg: u32,
-    attrs: u16,
+    attrs: u32,
     underline: u32,
     link: u32,
 }
@@ -87,7 +88,7 @@ impl StyleKey {
     fn slot(&self) -> usize {
         let mixed = self.fg.wrapping_mul(0x9E37_79B1)
             ^ self.bg.wrapping_mul(0x85EB_CA77)
-            ^ u32::from(self.attrs).wrapping_mul(0xC2B2_AE3D)
+            ^ self.attrs.wrapping_mul(0xC2B2_AE3D)
             ^ self.underline.wrapping_mul(0x27D4_EB2F)
             ^ self.link.wrapping_mul(0x1656_67B1);
         (mixed >> (32 - CACHE_BITS)) as usize
@@ -136,9 +137,9 @@ impl StyleId {
         (self.0 & !Self::SHOWS_ON_BLANK) as usize
     }
 
-    /// Whether a blank cell in this style looks different from an unstyled one.
+    /// Whether a blank cell has appearance or protection that must be retained.
     ///
-    /// True for a non-default foreground or background, inverse, underlines and strike-through.
+    /// True for a non-default color, inverse, underlines, strike-through, or protection.
     #[inline]
     pub fn shows_on_blank(self) -> bool {
         self.0 & Self::SHOWS_ON_BLANK != 0
