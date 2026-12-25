@@ -32,6 +32,11 @@ const RATE_REFILL_PER_SECOND: f64 = 1.;
 #[derive(Clone, Debug)]
 pub enum OscNotification {
     Legacy(String),
+    /// `OSC 777;notify`, with a separate title and body.
+    Titled {
+        title: String,
+        body: String,
+    },
     Kitty(KittyNotification),
 }
 
@@ -202,7 +207,7 @@ impl OscNotificationParser {
         messages
     }
 
-    /// Confirm a captured body is a real top-level OSC whose first parameter is 7, 9, 99, or 133.
+    /// Confirm a captured body is a real top-level OSC whose first parameter is 7, 9, 99, 133, or 777.
     ///
     /// The body is bounded by [`MAX_OSC_BYTES`] and the parser is reset first, so one sequence can
     /// never leak a dispatch into the decision made about the next one.
@@ -223,8 +228,9 @@ struct OscDispatch {
 
 impl Perform for OscDispatch {
     fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
-        self.dispatched =
-            params.first().is_some_and(|param| matches!(*param, b"7" | b"9" | b"99" | b"133"));
+        self.dispatched = params
+            .first()
+            .is_some_and(|param| matches!(*param, b"7" | b"9" | b"99" | b"133" | b"777"));
     }
 }
 
@@ -305,7 +311,7 @@ impl OscCapture {
                     raw.push(byte);
                 }
 
-                // Only OSC 7, 9, and 99 are captured. Stop retaining a body once it cannot be
+                // Only OSC 7, 9, 99, and 777 are captured. Stop retaining a body once it cannot be
                 // one of them, so an unrelated sequence is scanned for its terminator rather
                 // than buffered and re-parsed. Oversized bodies drop out the same way.
                 if raw.len() > MAX_OSC_BYTES || !may_be_captured(raw) {
@@ -319,14 +325,17 @@ impl OscCapture {
     }
 }
 
-/// Whether a body captured so far can still turn out to be a captured OSC 7, 9, 99, or 133
+/// Whether a body captured so far can still turn out to be a captured OSC 7, 9, 99, 133, or 777
 /// message.
 ///
 /// This mirrors the prefixes [`parse_osc`] accepts, so discarding a body that fails it cannot
 /// suppress a message that would otherwise have been produced.
 fn may_be_captured(prefix: &[u8]) -> bool {
-    let prefixes: &[&[u8]] =
-        if cfg!(test) { &[b"7;", b"9;", b"99;", b"133;"] } else { &[b"7;", b"9;", b"99;"] };
+    let prefixes: &[&[u8]] = if cfg!(test) {
+        &[b"7;", b"9;", b"99;", b"777;notify;", b"133;"]
+    } else {
+        &[b"7;", b"9;", b"99;", b"777;notify;"]
+    };
     prefixes.iter().any(|candidate| {
         let shared = prefix.len().min(candidate.len());
         prefix[..shared] == candidate[..shared]
@@ -344,6 +353,10 @@ fn parse_osc(raw: &[u8]) -> Option<OscMessage> {
 
     if let Some(message) = raw.strip_prefix(b"9;") {
         return parse_legacy(message).map(OscNotification::Legacy).map(OscMessage::Notification);
+    }
+
+    if let Some(message) = raw.strip_prefix(b"777;notify;") {
+        return parse_titled(message).map(OscMessage::Notification);
     }
 
     #[cfg(test)]
@@ -484,6 +497,19 @@ fn parse_legacy(message: &[u8]) -> Option<String> {
     }
 
     String::from_utf8(message.to_vec()).ok()
+}
+
+/// Parse the `title;body` of an `OSC 777;notify` request.
+///
+/// The body may contain semicolons, and may be missing.
+fn parse_titled(message: &[u8]) -> Option<OscNotification> {
+    if message.len() > MAX_PLAIN_PAYLOAD_BYTES || !is_escape_safe(message) {
+        return None;
+    }
+    let message = std::str::from_utf8(message).ok()?;
+    let (title, body) = message.split_once(';').unwrap_or((message, ""));
+    (!title.is_empty() || !body.is_empty())
+        .then(|| OscNotification::Titled { title: title.to_owned(), body: body.to_owned() })
 }
 
 fn parse_kitty(metadata: &[u8], payload: &[u8]) -> Option<KittyNotification> {
@@ -805,6 +831,9 @@ impl NotificationController {
             OscNotification::Legacy(title) => {
                 let assembly = Assembly { title, ..Default::default() };
                 self.submit(assembly, None, state);
+            },
+            OscNotification::Titled { title, body } => {
+                self.submit(Assembly { title, body, ..Default::default() }, None, state);
             },
             OscNotification::Kitty(request) => self.handle_kitty(request, state, notifier),
         }
@@ -1508,6 +1537,50 @@ mod tests {
         assert!(
             matches!(parse(b"\x1b]9;hello\x1b\\").as_slice(), [OscNotification::Legacy(value)] if value == "hello")
         );
+    }
+
+    #[test]
+    fn titled_notifications_parse_at_every_split() {
+        let input = b"\x1b]777;notify;Build;done; 2 warnings\x07\x1b]777;notify;Only title\x1b\\";
+        for split in 0..=input.len() {
+            let mut parser = OscNotificationParser::default();
+            let mut messages = parser.advance(&input[..split]);
+            messages.extend(parser.advance(&input[split..]));
+            let texts: Vec<_> = messages
+                .iter()
+                .map(|message| match message {
+                    OscMessage::Notification(OscNotification::Titled { title, body }) => {
+                        (title.as_str(), body.as_str())
+                    },
+                    other => panic!("unexpected {other:?}"),
+                })
+                .collect();
+            assert_eq!(texts, [("Build", "done; 2 warnings"), ("Only title", "")], "{split}");
+        }
+    }
+
+    #[test]
+    fn other_osc_777_commands_and_unsafe_text_are_ignored() {
+        assert!(parse(b"\x1b]777;precmd\x07").is_empty());
+        assert!(parse(b"\x1b]777;notify;;\x07").is_empty());
+        assert!(parse(b"\x1b]777;notify;a\x01b;c\x07").is_empty());
+        assert!(parse(b"\x1b]777;notify;\xff;c\x07").is_empty());
+        let long = [b"\x1b]777;notify;".as_slice(), &[b'a'; MAX_PLAIN_PAYLOAD_BYTES + 1], b"\x07"];
+        assert!(parse(&long.concat()).is_empty());
+    }
+
+    #[test]
+    fn titled_notification_keeps_its_body_and_obeys_the_switch() {
+        let (mut controller, state) = controller();
+        let request = || parse(b"\x1b]777;notify;Build;done\x07").remove(0);
+        controller.handle(request(), visible_window(), &TestNotifier::default());
+        controller.set_enabled(false);
+        controller.handle(request(), visible_window(), &TestNotifier::default());
+
+        let state = state.lock().unwrap();
+        assert_eq!(state.displayed.len(), 1);
+        assert_eq!(state.displayed[0].title, "Build");
+        assert_eq!(state.displayed[0].body, "done");
     }
 
     #[test]

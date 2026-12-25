@@ -63,6 +63,14 @@ pub struct Cursor<T> {
     /// Currently configured graphic character sets.
     pub charsets: Charsets,
 
+    /// Character set that text is printed with.
+    pub active_charset: CharsetIndex,
+
+    /// Whether origin mode (DECOM) was set when this cursor was saved.
+    ///
+    /// Only a saved cursor keeps this; for the active one the terminal's mode flags decide.
+    pub origin_mode: bool,
+
     /// Character set invoked for the next graphic character.
     pub single_shift: Option<CharsetIndex>,
 
@@ -509,6 +517,8 @@ impl<T> Grid<T> {
             template: f(&cursor.template),
             erase: f(&cursor.erase),
             charsets: cursor.charsets,
+            active_charset: cursor.active_charset,
+            origin_mode: cursor.origin_mode,
             single_shift: cursor.single_shift,
             input_needs_wrap: cursor.input_needs_wrap,
         };

@@ -27,7 +27,7 @@ is therefore decided in three places:
    sequence does. `vte`'s `Handler` trait gives every method an empty default, so a method
    Vivido does not override is a parse-only no-op.
 3. **Pre-parser scanners** (`src/terminal/event_loop.rs`, `src/osc_notification.rs`) — intercept
-   OSC 7 working-directory reports, OSC 9/99 desktop notifications, OSC 9;4 progress, DCS
+   OSC 7 working-directory reports, OSC 9/99/777 desktop notifications, OSC 9;4 progress, DCS
    queries, and Vivid media
    anchors before `vte` sees them. The same scanner marks Kitty graphics commands so they stay
    out of the automation transcript; it does not interpret them, and they are still parsed by
@@ -67,7 +67,7 @@ foreground-process lifecycle.
 | BEL | `0x07` | ✅ | Emits `Event::Bell`. |
 | BS | `0x08` | ✅ | Cursor left, stops at column 0. |
 | HT | `0x09` | ✅ | Next tab stop; honors configured charsets. |
-| LF | `0x0A` | ✅ | Scrolls at bottom margin. |
+| LF | `0x0A` | ✅ | Scrolls at bottom margin. Keeps the column unless LNM is set. |
 | VT | `0x0B` | ✅ | Treated as LF. |
 | FF | `0x0C` | ✅ | Treated as LF. |
 | CR | `0x0D` | ✅ | Column 0. |
@@ -82,17 +82,17 @@ foreground-process lifecycle.
 
 | Name | Sequence | Status | Notes |
 |---|---|---|---|
-| DECSC | `ESC 7` | ✅ | Saves full cursor (position, attrs, charsets, origin mode). |
+| DECSC | `ESC 7` | ✅ | Saves position, attributes, charsets, active charset, pending wrap, and origin mode, separately for each screen. |
 | DECRC | `ESC 8` | ✅ | |
-| IND | `ESC D` | ✅ | |
-| RI | `ESC M` | ✅ | Scrolls down at top margin. |
-| NEL | `ESC E` | ✅ | CR + LF. |
-| HTS | `ESC H` | ✅ | Sets tab stop at cursor column. |
+| IND | `ESC D`, `0x84` | ✅ | |
+| RI | `ESC M`, `0x8D` | ✅ | Scrolls down at top margin. |
+| NEL | `ESC E`, `0x85` | ✅ | CR + LF. |
+| HTS | `ESC H`, `0x88` | ✅ | Sets tab stop at cursor column. |
 | SS2 / SS3 | `ESC N / ESC O`, `0x8E / 0x8F` | ✅ | Invokes the designated G2 or G3 set for one graphic character. |
 | RIS | `ESC c` | ✅ | Full reset: grids, modes, tabs, title stack, selection, keyboard-mode stack. |
 | DECKPAM | `ESC =` | ✅ | |
 | DECKPNM | `ESC >` | ✅ | |
-| DECALN | `ESC # 8` | ✅ | Fills screen with `E`; does not move the cursor or reset margins. |
+| DECALN | `ESC # 8` | ✅ | Fills screen with `E`, resets the margins, and homes the cursor. |
 | DECID | `ESC Z` | ✅ | Replies like primary DA. |
 | Charset designation | `ESC ( 0`, `ESC ) B`, … | ✅ | G0–G3 via `( ) * +`. Two charsets only: ASCII (`B`) and DEC Special Graphics / line drawing (`0`). |
 | DECDHL/DECDWL/DECSWL | `ESC # 3/4/5/6` | ❌ | Double-height/width lines unsupported. |
@@ -105,7 +105,7 @@ foreground-process lifecycle.
 | CUF / CUB | `CSI Pn C / D` | ✅ | |
 | CNL / CPL | `CSI Pn E / F` | ✅ | |
 | CUP / HVP | `CSI y ; x H / f` | ✅ | Origin-mode aware (relative to margins). |
-| CHT / CBT | `CSI Pn I / Z` | ✅ | |
+| CHT / CBT | `CSI Pn I / Z` | ✅ | CBT stops at the left margin when no tab stop remains. |
 | VPA | `CSI Py d` | ✅ | |
 | VPR | `CSI Pn e` | ✅ | |
 | HPA | `CSI Px \` | ✅ | |
@@ -119,8 +119,8 @@ foreground-process lifecycle.
 | ICH | `CSI Pn @` | ✅ | |
 | DCH | `CSI Pn P` | ✅ | |
 | ECH | `CSI Pn X` | ✅ | |
-| IL | `CSI Pn L` | ✅ | Only inside the scroll region. |
-| DL | `CSI Pn M` | ✅ | Only inside the scroll region. |
+| IL | `CSI Pn L` | ✅ | Only inside the scroll region. Returns the cursor to the left margin. |
+| DL | `CSI Pn M` | ✅ | Only inside the scroll region. Returns the cursor to the left margin. |
 | ED | `CSI Ps J` | ✅ | 0, 1, 2, 3 (3 clears scrollback). On Windows, ED 3 also invalidates the Vivid scene (ConPTY `cls` translation). |
 | EL | `CSI Ps K` | ✅ | 0, 1, 2. |
 | SU / SD | `CSI Pn S / T` | ✅ | |
@@ -138,7 +138,7 @@ ANSI modes (`CSI Ps h/l`):
 | Name | Mode | Status | Notes |
 |---|---|---|---|
 | IRM | 4 | ✅ | Insert mode shifts cells right. |
-| LNM | 20 | ✅ | LF also does CR. |
+| LNM | 20 | ✅ | LF, VT, and FF also do CR, and Enter sends CR LF. |
 | KAM, others | — | ❌ | Unknown ANSI modes are ignored. |
 
 DEC private modes (`CSI ? Ps h/l`):
@@ -169,6 +169,7 @@ DEC private modes (`CSI ? Ps h/l`):
 | Bracketed paste | 2004 | ✅ | Wraps pastes in `CSI 200~` … `CSI 201~` on input. |
 | Synchronized output | 2026 | ✅ | Handled inside `vte`'s processor: output is batched until `CSI ? 2026 l` or a timeout, then rendered as one frame. DECRPM reports *reset*. |
 | Color scheme reporting | 2031 | ✅ | Sends `CSI ? 997 ; Ps n` when a configuration update changes the terminal palette between light and dark. |
+| In-band resize | 2048 | ✅ | Sends `CSI 48 ; rows ; cols ; height ; width t`, in pixels for the last two, each time the mode is enabled and whenever the grid or cell size changes. |
 
 ## CSI — identification and reports
 
@@ -185,7 +186,7 @@ DEC private modes (`CSI ? Ps h/l`):
 | DECRQM (ANSI) | `CSI Ps $ p` | ✅ | IRM, LNM only; others reply 0. |
 | DECSCUSR | `CSI Ps SP q` | ✅ | 0–6 → block/underline/beam × blinking. |
 | XTSHIFTESCAPE | `CSI > Ps s` | ❌ | Unhandled. |
-| Window ops | `CSI Ps t` | ⚠️ | 14 (pixel size, replies `CSI 4 ; h ; w t`), 16 (cell size in pixels, replies `CSI 6 ; h ; w t`), 18 (char size, replies `CSI 8 ; rows ; cols t`), 22/23 (title stack push/pop) are supported. All other XTWINOPS (resize, iconify, raise, title query) are unhandled. |
+| Window ops | `CSI Ps t` | ⚠️ | 14 (pixel size, replies `CSI 4 ; h ; w t`), 16 (cell size in pixels, replies `CSI 6 ; h ; w t`), 18 (char size, replies `CSI 8 ; rows ; cols t`), 22/23 (title stack push/pop) are supported. Icon-only pushes and pops (`22 ; 1`, `23 ; 1`) do nothing, because there is no icon title. All other XTWINOPS (resize, iconify, raise, title query) are unhandled. |
 | Bidirectional SCP | `CSI Ps ; Ps SP k` | ⚠️ | Dispatched by `vte`; `set_scp` is not implemented — no-op, no BiDi state. |
 
 ## SGR — character attributes (`CSI … m`)
@@ -193,9 +194,9 @@ DEC private modes (`CSI ? Ps h/l`):
 | Attribute | Codes | Status | Notes |
 |---|---|---|---|
 | Reset | 0 | ✅ | |
-| Bold / dim | 1 / 2 | ✅ | Cancel via 21 (bold) and 22 (both). |
+| Bold / dim | 1 / 2 | ✅ | Cancel both via 22. |
 | Italic | 3 / 23 | ✅ | |
-| Underline styles | 4, 4:2, 4:3, 4:4, 4:5 / 24 | ✅ | Single, double, undercurl, dotted, dashed; mutually exclusive. Underline color via 58/59 (incl. `58:2:r:g:b` colon form and `38`-style sub-params). |
+| Underline styles | 4, 21, 4:2, 4:3, 4:4, 4:5 / 24 | ✅ | Single, double (21 or 4:2), undercurl, dotted, dashed; mutually exclusive. Underline color via 58/59 (incl. `58:2:r:g:b` colon form and `38`-style sub-params). |
 | Slow/rapid blink | 5 / 6 / 25 | ✅ | Slow toggles every 500 ms and rapid every 160 ms. SGR 25 clears blink for subsequent text. |
 | Reverse | 7 / 27 | ✅ | |
 | Hidden | 8 / 28 | ✅ | |
@@ -223,7 +224,7 @@ not fit at end-of-line get a leading spacer cell when DECAWM is on.
 | Kitty notifications | 99 | ✅ | Payload assembly, `a=`, `f=`, `o=`, `u=`, `s=`, `i=`/`d=` (close, focus, query) subsets, bounded and rate-limited. |
 | FG / BG / cursor color | 10, 11, 12 | ✅ | Set and `?` query; multiple colors per sequence accepted up to index 12. |
 | Pointer / Tek / highlight colors | 13–19 | ❌ | |
-| Kitty color protocol | 21 | ❌ | |
+| Kitty color protocol | 21 | ⚠️ | Set (`key=spec`), query (`key=?`), and reset (`key`) for `foreground`, `background`, `cursor`, and palette entries `0`–`255`. All queries in a request share one reply. Other keys, such as the selection colors, answer `unknown=` with the name in base64. |
 | Pointer shape | 22 | ✅ | `vte` validates the shape; Term stores it and emits `MouseCursorDirty`. Precedence: message bar / hint highlight, then the app-requested shape, then the mouse-report arrow, then the text caret. Cleared by RIS. |
 | Cursor shape | 50 | ✅ | `CursorShape=0/1/2` only. |
 | Clipboard | 52 | ✅ | Writes base64-encoded UTF-8 text to every listed selector. A `?` query reads the first available selection in order. Supports `c` clipboard, `p` primary, `q` secondary, `s` preferred selection, and cut buffers `0`–`7`. An empty list means `s0`. See the policy and buffer details below. |
@@ -232,6 +233,7 @@ not fit at end-of-line get a leading spacer cell when DECAWM is on.
 | Reset FG / BG / cursor | 110, 111, 112 | ✅ | |
 | Reset pointer/Tek/highlight | 113–119 | ❌ | |
 | Shell integration | 133 | ✅ | `A` prompt start, `B` input start, `C` output start, and `D[;exit]` command finish. Prompt, input, and output ranges follow primary scrollback and reflow. Drives prompt navigation, output selection, IPC `inspect` and `wait`, and command-finish notifications. `N` and `I` are aliases for `A` and `B`. `P` reports a continuation prompt for lifecycle consumers. |
+| Desktop notification | 777 | ✅ | `777 ; notify ; title ; body`. Shares the limits, rate limiting, and `terminal.osc_notifications` switch of OSC 9 and 99. Other commands are ignored. |
 | Session color scheme (ConPTY) | 9;1 / 9;… variants | ❌ | |
 
 OSC 52 follows [xterm’s selector assignments](https://invisible-island.net/xterm/ctlseqs/ctlseqs.html).
@@ -254,7 +256,7 @@ that reaches the right margin. Optional shell metadata such as `aid`, `cl`, and 
 | Name | Sequence | Status | Notes |
 |---|---|---|---|
 | DECRQSS | `DCS $ q … ST` | ✅ | Intercepts before `vte`. Reports `m` (SGR), `r` (vertical margins), `s` (horizontal margins), `SP q` (cursor shape and blink, codes 1–6), `"p` (fixed conformance level), and `"q` (DECSCA). Other requests get the error reply `DCS 0 $ r ST`. Host-only hollow/hidden cursor shapes report block. Bodies bounded to 4 KiB, then resynchronized. |
-| XTGETTCAP | `DCS + q … ST` | ✅ | Reports `TN=xterm-vivido`, `Co=256`, `RGB=8`, `Tc`. |
+| XTGETTCAP | `DCS + q … ST` | ✅ | Reports `TN=xterm-vivido`, `Co=256`, `RGB=8`, `Tc`, the live `cols` and `lines`, and the terminfo strings `Ms`, `Ss`, `Se`, `Smulx`, and `Setulc`. Each requested name gets its own reply, `DCS 0 + r name ST` when unknown. |
 | XTSETTCAP | `DCS + p … ST` | ⚠️ | Parsed and hex-validated, then ignored — applications cannot change the identity. |
 | tmux passthrough | `DCS tmux; … ST` | ✅ | Decodes doubled ESC bytes and dispatches complete payloads through the PTY pipeline. Limits are 64 KiB of decoded data per envelope and four nested layers. |
 | Sixel | `DCS … q … ST` | ⚠️ | Consumed cleanly (never rendered as garbage); no decoder. |
@@ -292,7 +294,7 @@ that reaches the right margin. Optional shell metadata such as `aid`, `cl`, and 
 | Bracketed paste | ✅ | Wraps on input when mode 2004 is set. |
 | Focus in/out | ✅ | `CSI I` / `CSI O` under mode 1004. |
 | Mouse encodings | ✅ | X10/legacy, UTF-8 extended, SGR extended; SGR reports switch to pixel coordinates under mode 1016. |
-| Kitty keyboard protocol | ✅ | All five progressive-enhancement flags (disambiguate, event types, alternate keys, report-all-keys, associated text); `CSI = f;m u` set, `CSI > u` push, `CSI < u` pop, `CSI ? u` query; per-screen mode stacks on the alternate screen. Always compiled in (`kitty_keyboard: true`). |
+| Kitty keyboard protocol | ✅ | All five progressive-enhancement flags (disambiguate, event types, alternate keys, report-all-keys, associated text); `CSI = f;m u` set, `CSI > u` push, `CSI < u` pop, `CSI ? u` query; the alternate-keys flag also reports the US-layout key at the same position; per-screen mode stacks on the alternate screen. Always compiled in (`kitty_keyboard: true`). |
 | modifyOtherKeys | ⚠️ | `CSI > 4 ; Pm m` and the `CSI ? 4 m` query are parsed by `vte` but Vivido keeps no state and sends no reply; key encoding is driven by the kitty protocol flags instead. |
 
 ## Deliberate behavioral notes

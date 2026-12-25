@@ -287,7 +287,7 @@ osc52 = { read = "ask", write = "allow" }
 # enabled bracketed paste, where they would run as keystrokes.
 paste_protection = true
 
-# Allow terminal applications to create desktop notifications through OSC 9 and OSC 99.
+# Allow terminal applications to create desktop notifications through OSC 9, OSC 99, and OSC 777.
 osc_notifications = true
 
 # Signal when a slow shell command finishes (requires a shell emitting OSC 133 markers).

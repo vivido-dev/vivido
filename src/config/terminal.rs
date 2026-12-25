@@ -15,7 +15,7 @@ pub struct Terminal {
     pub answerback: String,
     /// Ask before pasting text that would run commands in an application without bracketed paste.
     pub paste_protection: bool,
-    /// Allow terminal applications to create desktop notifications through OSC 9/99.
+    /// Allow terminal applications to create desktop notifications through OSC 9/99/777.
     pub osc_notifications: bool,
     /// Draw a progress bar for OSC 9;4 reports and activity reported by spinner titles.
     pub progress: bool,

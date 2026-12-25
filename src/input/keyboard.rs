@@ -5,7 +5,7 @@ use vivid_protocol::revision::{GrantGeneration, InputEpoch, SurfaceGeneration};
 use winit::event::{ElementState, KeyEvent};
 #[cfg(target_os = "macos")]
 use winit::keyboard::ModifiersKeyState;
-use winit::keyboard::{Key, KeyLocation, ModifiersState, NamedKey, PhysicalKey};
+use winit::keyboard::{Key, KeyCode, KeyLocation, ModifiersState, NamedKey, PhysicalKey};
 #[cfg(target_os = "macos")]
 use winit::platform::macos::OptionAsAlt;
 
@@ -220,6 +220,9 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
             }
 
             bytes.extend_from_slice(text.as_bytes());
+            if key.logical_key == Key::Named(NamedKey::Enter) && sends_newline(mode) {
+                bytes.push(b'\n');
+            }
             bytes
         };
 
@@ -822,12 +825,9 @@ impl SequenceBuilder {
                 unicode_key_code = u32::from(unmodded.chars().next().unwrap_or(unshifted_ch));
             }
 
-            // NOTE: Base layouts are ignored, since winit doesn't expose this information
-            // yet.
-            let payload = if self.mode.contains(TermMode::REPORT_ALTERNATE_KEYS)
-                && alternate_key_code != unicode_key_code
-            {
-                format!("{unicode_key_code}:{alternate_key_code}")
+            let payload = if self.mode.contains(TermMode::REPORT_ALTERNATE_KEYS) {
+                let base = base_layout_key(key.physical_key);
+                alternate_key_codes(unicode_key_code, alternate_key_code, base)
             } else {
                 unicode_key_code.to_string()
             };
@@ -1128,6 +1128,83 @@ impl From<ModifiersState> for SequenceModifiers {
     }
 }
 
+/// Whether Enter sends CR LF rather than CR (LNM).
+fn sends_newline(mode: TermMode) -> bool {
+    mode.contains(TermMode::LINE_FEED_NEW_LINE)
+}
+
+/// The character a key types on the US layout (PC-101), for keys that type one.
+///
+/// Kitty's base layout key: it lets an application match `Ctrl+C` by position when the active
+/// layout types another script.
+fn base_layout_key(key: PhysicalKey) -> Option<char> {
+    let PhysicalKey::Code(code) = key else {
+        return None;
+    };
+    Some(match code {
+        KeyCode::KeyA => 'a',
+        KeyCode::KeyB => 'b',
+        KeyCode::KeyC => 'c',
+        KeyCode::KeyD => 'd',
+        KeyCode::KeyE => 'e',
+        KeyCode::KeyF => 'f',
+        KeyCode::KeyG => 'g',
+        KeyCode::KeyH => 'h',
+        KeyCode::KeyI => 'i',
+        KeyCode::KeyJ => 'j',
+        KeyCode::KeyK => 'k',
+        KeyCode::KeyL => 'l',
+        KeyCode::KeyM => 'm',
+        KeyCode::KeyN => 'n',
+        KeyCode::KeyO => 'o',
+        KeyCode::KeyP => 'p',
+        KeyCode::KeyQ => 'q',
+        KeyCode::KeyR => 'r',
+        KeyCode::KeyS => 's',
+        KeyCode::KeyT => 't',
+        KeyCode::KeyU => 'u',
+        KeyCode::KeyV => 'v',
+        KeyCode::KeyW => 'w',
+        KeyCode::KeyX => 'x',
+        KeyCode::KeyY => 'y',
+        KeyCode::KeyZ => 'z',
+        KeyCode::Digit0 => '0',
+        KeyCode::Digit1 => '1',
+        KeyCode::Digit2 => '2',
+        KeyCode::Digit3 => '3',
+        KeyCode::Digit4 => '4',
+        KeyCode::Digit5 => '5',
+        KeyCode::Digit6 => '6',
+        KeyCode::Digit7 => '7',
+        KeyCode::Digit8 => '8',
+        KeyCode::Digit9 => '9',
+        KeyCode::Backquote => '`',
+        KeyCode::Minus => '-',
+        KeyCode::Equal => '=',
+        KeyCode::BracketLeft => '[',
+        KeyCode::BracketRight => ']',
+        KeyCode::Backslash => '\\',
+        KeyCode::Semicolon => ';',
+        KeyCode::Quote => '\'',
+        KeyCode::Comma => ',',
+        KeyCode::Period => '.',
+        KeyCode::Slash => '/',
+        _ => return None,
+    })
+}
+
+/// Kitty key code field: `key[:[shifted][:base]]`, with the alternates only where they differ.
+fn alternate_key_codes(key: u32, shifted: u32, base: Option<char>) -> String {
+    let shifted = (shifted != key).then_some(shifted);
+    let base = base.map(u32::from).filter(|base| *base != key);
+    match (shifted, base) {
+        (None, None) => key.to_string(),
+        (Some(shifted), None) => format!("{key}:{shifted}"),
+        (None, Some(base)) => format!("{key}::{base}"),
+        (Some(shifted), Some(base)) => format!("{key}:{shifted}:{base}"),
+    }
+}
+
 /// Check whether the `text` is `0x7f`, `C0` or `C1` control code.
 fn is_control_character(text: &str) -> bool {
     // 0x7f (DEL) is included here since it has a dedicated control code (`^?`) which generally
@@ -1307,6 +1384,9 @@ pub fn encode_ipc_key_event(
             bytes.push(b'\x1b');
         }
         bytes.push(byte);
+        if byte == b'\r' && sends_newline(mode) {
+            bytes.push(b'\n');
+        }
         return Ok(bytes);
     }
 
@@ -1431,6 +1511,9 @@ pub fn encode_ipc_key_event(
             bytes.push(b'\x1b');
         }
         bytes.push(literal);
+        if literal == b'\r' && sends_newline(mode) {
+            bytes.push(b'\n');
+        }
         return Ok(bytes);
     }
 
@@ -1589,8 +1672,42 @@ fn ipc_logical_key(key: &str) -> Result<(Key, KeyLocation), crate::polling::ipc:
 mod ipc_tests {
     use winit::keyboard::{Key, ModifiersState, NamedKey};
 
-    use super::{PaletteCommand, encode_ipc_key_event, ipc_hid_usage, palette_command};
+    use super::{
+        PaletteCommand, alternate_key_codes, base_layout_key, encode_ipc_key_event, ipc_hid_usage,
+        palette_command,
+    };
     use crate::terminal::term::TermMode;
+
+    #[test]
+    fn enter_sends_a_line_feed_too_in_newline_mode() {
+        let key = |name, mode| encode_ipc_key_event(name, &[], mode, false).unwrap();
+        let newline = TermMode::LINE_FEED_NEW_LINE;
+        assert_eq!(key("Enter", TermMode::empty()), b"\r");
+        assert_eq!(key("Enter", newline), b"\r\n");
+        assert_eq!(key("KeypadEnter", newline), b"\r\n");
+        assert_eq!(key("Tab", newline), b"\t");
+        // The Kitty protocol names the key, so the mode has nothing to add.
+        assert_eq!(key("Enter", newline | TermMode::REPORT_ALL_KEYS_AS_ESC), b"\x1b[13;1u");
+    }
+
+    #[test]
+    fn alternate_keys_appear_only_where_they_differ() {
+        let codes = |key, shifted, base| alternate_key_codes(key as u32, shifted as u32, base);
+        assert_eq!(codes('c', 'c', Some('c')), "99");
+        assert_eq!(codes('c', 'C', Some('c')), "99:67");
+        assert_eq!(codes('с', 'с', Some('c')), "1089::99");
+        assert_eq!(codes('с', 'С', Some('c')), "1089:1057:99");
+        assert_eq!(codes('é', 'é', None), "233");
+    }
+
+    #[test]
+    fn base_layout_keys_come_from_the_physical_position() {
+        use winit::keyboard::{KeyCode, NativeKeyCode, PhysicalKey};
+        assert_eq!(base_layout_key(PhysicalKey::Code(KeyCode::KeyC)), Some('c'));
+        assert_eq!(base_layout_key(PhysicalKey::Code(KeyCode::Semicolon)), Some(';'));
+        assert_eq!(base_layout_key(PhysicalKey::Code(KeyCode::Enter)), None);
+        assert_eq!(base_layout_key(PhysicalKey::Unidentified(NativeKeyCode::Unidentified)), None);
+    }
 
     #[test]
     fn hosted_key_validation_reuses_native_names_without_accepting_raw_controls() {

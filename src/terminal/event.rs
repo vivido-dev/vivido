@@ -53,6 +53,12 @@ pub enum Event {
     /// expected escape sequence format.
     ColorRequest(usize, Arc<dyn Fn(Rgb) -> String + Sync + Send + 'static>),
 
+    /// Request to write a reply naming several colors to the PTY.
+    ///
+    /// The attached function formats the reply. It is given a lookup for the configured color at
+    /// an index, for the colors the application has not changed.
+    ColorReport(ColorReport),
+
     /// Write some text to the PTY.
     PtyWrite(String),
 
@@ -142,6 +148,9 @@ pub enum Event {
     ChildExit(ExitStatus),
 }
 
+/// Formats a reply that names several colors, given a lookup for configured ones.
+pub type ColorReport = Arc<dyn Fn(&dyn Fn(usize) -> Rgb) -> String + Sync + Send>;
+
 impl Debug for Event {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
@@ -149,6 +158,7 @@ impl Debug for Event {
             Event::ClipboardLoad(ty, _) => write!(f, "ClipboardLoad({ty:?})"),
             Event::TextAreaSizeRequest(_) => write!(f, "TextAreaSizeRequest"),
             Event::ColorRequest(index, _) => write!(f, "ColorRequest({index})"),
+            Event::ColorReport(_) => write!(f, "ColorReport"),
             Event::PtyWrite(text) => write!(f, "PtyWrite({text})"),
             Event::Title(title) => write!(f, "Title({title})"),
             Event::WorkingDirectory { .. } => f.write_str("WorkingDirectory"),

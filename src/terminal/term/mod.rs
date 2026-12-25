@@ -1,5 +1,6 @@
 //! Exports the `Term` type which is a high-level API for the Grid.
 
+use std::borrow::Cow;
 use std::ops::{Index, IndexMut, Range};
 use std::sync::Arc;
 use std::{cmp, iter, mem, slice, str};
@@ -7,7 +8,7 @@ use std::{cmp, iter, mem, slice, str};
 use serde::{Deserialize, Serialize};
 
 use base64::Engine;
-use base64::engine::general_purpose::STANDARD as Base64;
+use base64::engine::general_purpose::{STANDARD as Base64, STANDARD_NO_PAD as Base64Unpadded};
 use bitflags::bitflags;
 use log::{debug, trace};
 use memchr::memchr;
@@ -26,9 +27,9 @@ use crate::terminal::term::cell::{Cell, Flags, LineLength, UnpackedCell};
 use crate::terminal::term::color::Colors;
 use crate::terminal::term::style::{Style, StyleTable};
 use crate::terminal::vvte::ansi::{
-    self, Attr, CharsetIndex, Color, CursorShape, CursorStyle, Handler, Hyperlink, KeyboardModes,
-    KeyboardModesApplyBehavior, NamedColor, NamedMode, NamedPrivateMode, PrivateMode, Rgb,
-    StandardCharset,
+    self, Attr, CharsetIndex, Color, ColorControlAction, ColorControlField, CursorShape,
+    CursorStyle, Handler, Hyperlink, KeyboardModes, KeyboardModesApplyBehavior, NamedColor,
+    NamedMode, NamedPrivateMode, PrivateMode, Rgb, StandardCharset,
 };
 // The same `cursor-icon` type winit re-exports, keeping this module winit-free.
 use crate::terminal::vvte::ansi::cursor_icon::CursorIcon;
@@ -282,6 +283,8 @@ bitflags! {
         const REVERSE_VIDEO            = 1 << 25;
         /// Report host color scheme changes to the application.
         const COLOR_SCHEME_REPORTING   = 1 << 26;
+        /// Report text area size changes to the application (DECSET 2048).
+        const IN_BAND_RESIZE           = 1 << 27;
         /// All mouse-reporting modes.
         const MOUSE_MODE              = Self::MOUSE_REPORT_CLICK.bits() | Self::MOUSE_MOTION.bits() | Self::MOUSE_DRAG.bits();
         /// All supported extended keyboard-protocol flags.
@@ -505,9 +508,6 @@ pub struct Term<T> {
 
     /// Styles the cells of both grids refer to.
     styles: StyleTable,
-
-    /// Index into `charsets`, pointing to what ASCII is currently being mapped to.
-    active_charset: CharsetIndex,
 
     /// Tabstops.
     tabs: TabStops,
@@ -855,7 +855,6 @@ impl<T> Term<T> {
             tabs,
             inactive_keyboard_mode_stack: Default::default(),
             keyboard_mode_stack: Default::default(),
-            active_charset: Default::default(),
             cursor_style: Default::default(),
             mouse_cursor_icon: Default::default(),
             colors: color::Colors::default(),
@@ -1008,39 +1007,51 @@ impl<T> Term<T> {
         self.event_proxy.send_event(Event::PtyWrite(format!("\x1bP1$r{status}\x1b\\")));
     }
 
+    /// Value of a terminfo capability, empty for one that is only present.
+    ///
+    /// String values match `extra/vivido.info`.
+    fn termcap(&self, name: &[u8]) -> Option<Cow<'static, str>> {
+        Some(match name {
+            b"TN" => "xterm-vivido".into(),
+            b"Co" => "256".into(),
+            b"RGB" => "8".into(),
+            b"Tc" => "".into(),
+            b"cols" => self.columns().to_string().into(),
+            b"lines" => self.screen_lines().to_string().into(),
+            // Clipboard, cursor style and its reset, underline style, and underline color.
+            b"Ms" => "\x1b]52;%p1%s;%p2%s\x07".into(),
+            b"Ss" => "\x1b[%p1%d q".into(),
+            b"Se" => "\x1b[0 q".into(),
+            b"Smulx" => "\x1b[4:%p1%dm".into(),
+            b"Setulc" => {
+                concat!("\x1b[58:2::%p1%{65536}%/%d:", "%p1%{256}%/%{255}%&%d:", "%p1%{255}%&%dm")
+                    .into()
+            },
+            _ => return None,
+        })
+    }
+
     fn report_termcap(&self, request: &[u8])
     where
         T: EventListener,
     {
-        let mut values = Vec::new();
+        // Each name gets its own reply, so an unknown one cannot hide the rest of the request.
         for encoded_name in request.split(|byte| *byte == b';') {
-            let Some(name) = decode_hex(encoded_name) else { continue };
-            let value = match name.as_slice() {
-                b"TN" => Some(Some(b"xterm-vivido".as_slice())),
-                b"Co" => Some(Some(b"256".as_slice())),
-                b"RGB" => Some(Some(b"8".as_slice())),
-                b"Tc" => Some(None),
-                _ => None,
+            // A name that is not hex cannot be echoed back.
+            let Some(name) = decode_hex(encoded_name).filter(|name| !name.is_empty()) else {
+                self.event_proxy.send_event(Event::PtyWrite("\x1bP0+r\x1b\\".to_owned()));
+                continue;
             };
-            let Some(value) = value else { continue };
-            let mut entry = encoded_name.to_vec();
-            if let Some(value) = value {
-                entry.push(b'=');
-                entry.extend_from_slice(encode_hex(value).as_bytes());
-            }
-            values.push(entry);
+            let encoded_name = String::from_utf8_lossy(encoded_name);
+            let reply = match self.termcap(&name) {
+                Some(value) if value.is_empty() => format!("\x1bP1+r{encoded_name}\x1b\\"),
+                Some(value) => {
+                    format!("\x1bP1+r{encoded_name}={}\x1b\\", encode_hex(value.as_bytes()))
+                },
+                None => format!("\x1bP0+r{encoded_name}\x1b\\"),
+            };
+            self.event_proxy.send_event(Event::PtyWrite(reply));
         }
-        let reply = if values.is_empty() {
-            "\x1bP0+r\x1b\\".to_owned()
-        } else {
-            let values = values
-                .iter()
-                .map(|value| String::from_utf8_lossy(value))
-                .collect::<Vec<_>>()
-                .join(";");
-            format!("\x1bP1+r{values}\x1b\\")
-        };
-        self.event_proxy.send_event(Event::PtyWrite(reply));
     }
 
     /// Collect the information about the changes in the lines, which
@@ -1107,6 +1118,24 @@ impl<T> Term<T> {
     #[cfg(target_os = "macos")]
     pub(crate) fn take_accessibility_content_dirty(&mut self) -> bool {
         mem::take(&mut self.accessibility_content_dirty)
+    }
+
+    /// Report the text area size if the application asked for in-band resize reports.
+    ///
+    /// Call this after the text area changed in cells or in pixels.
+    pub fn report_resize(&self)
+    where
+        T: EventListener,
+    {
+        if !self.mode.contains(TermMode::IN_BAND_RESIZE) {
+            return;
+        }
+        self.event_proxy.send_event(Event::TextAreaSizeRequest(Arc::new(|size| {
+            let (lines, columns) = (size.num_lines, size.num_cols);
+            let height = u32::from(lines) * u32::from(size.cell_height);
+            let width = u32::from(columns) * u32::from(size.cell_width);
+            format!("\x1b[48;{lines};{columns};{height};{width}t")
+        })));
     }
 
     /// Set new options for the [`Term`].
@@ -1703,16 +1732,14 @@ impl<T> Term<T> {
             self.inactive_grid.cursor = self.grid.cursor.clone();
 
             // Drop information about the primary screens saved cursor.
-            self.grid.saved_cursor = self.grid.cursor.clone();
+            self.save_cursor();
 
             // Reset alternate screen contents.
             self.inactive_grid.reset_region(..);
         }
 
         mem::swap(&mut self.keyboard_mode_stack, &mut self.inactive_keyboard_mode_stack);
-        let keyboard_mode =
-            self.keyboard_mode_stack.last().copied().unwrap_or(KeyboardModes::NO_MODE).into();
-        self.set_keyboard_mode(keyboard_mode, KeyboardModesApplyBehavior::Replace);
+        self.apply_keyboard_mode();
 
         mem::swap(&mut self.grid, &mut self.inactive_grid);
         self.mode ^= TermMode::ALT_SCREEN;
@@ -2285,17 +2312,22 @@ impl<T> Term<T> {
         self.move_cursor_to((point.line + lines).clamp(top, bottom), point.column);
     }
 
-    #[inline]
-    fn set_keyboard_mode(&mut self, mode: TermMode, apply: KeyboardModesApplyBehavior) {
-        let active_mode = self.mode & TermMode::KITTY_KEYBOARD_PROTOCOL;
-        self.mode &= !TermMode::KITTY_KEYBOARD_PROTOCOL;
-        let new_mode = match apply {
-            KeyboardModesApplyBehavior::Replace => mode,
-            KeyboardModesApplyBehavior::Union => active_mode.union(mode),
-            KeyboardModesApplyBehavior::Difference => active_mode.difference(mode),
-        };
-        trace!("Setting keyboard mode to {new_mode:?}");
-        self.mode |= new_mode;
+    /// Keyboard modes in effect: the top of the active screen's stack.
+    fn keyboard_mode(&self) -> KeyboardModes {
+        self.keyboard_mode_stack.last().copied().unwrap_or(KeyboardModes::NO_MODE)
+    }
+
+    /// Bring the terminal mode flags in step with [`Self::keyboard_mode`].
+    fn apply_keyboard_mode(&mut self) {
+        let mode = TermMode::from(self.keyboard_mode());
+        trace!("Setting keyboard mode to {mode:?}");
+        self.mode = (self.mode & !TermMode::KITTY_KEYBOARD_PROTOCOL) | mode;
+    }
+
+    /// Save the cursor of the active screen with the origin mode in effect.
+    fn save_cursor(&mut self) {
+        self.grid.saved_cursor = self.grid.cursor.clone();
+        self.grid.saved_cursor.origin_mode = self.mode.contains(TermMode::ORIGIN);
     }
 }
 
@@ -2307,7 +2339,7 @@ impl<T: EventListener> Term<T> {
     /// change at the row's end, a cell that needs cleanup, controls, a pending wrap) goes through
     /// [`Term::input`], so the result is identical to printing character by character.
     fn write_text_run(&mut self, text: &str) {
-        if self.grid.cursor.charsets[self.active_charset] != StandardCharset::Ascii
+        if self.grid.cursor.charsets[self.grid.cursor.active_charset] != StandardCharset::Ascii
             || self.grid.cursor.single_shift.is_some()
             || self.has_horizontal_margins()
             || self.mode.contains(TermMode::INSERT)
@@ -2374,7 +2406,7 @@ impl<T: EventListener> Term<T> {
     /// Only printable bytes written over plain cells take the fill; DEL, controls, and cells
     /// that own wide-character or extra state fall back to scalar input one byte at a time.
     fn write_ascii_run(&mut self, mut bytes: &[u8]) {
-        if self.grid.cursor.charsets[self.active_charset] != StandardCharset::Ascii
+        if self.grid.cursor.charsets[self.grid.cursor.active_charset] != StandardCharset::Ascii
             || self.grid.cursor.single_shift.is_some()
             || self.has_horizontal_margins()
             || self.mode.contains(TermMode::INSERT)
@@ -2436,8 +2468,8 @@ impl<T: EventListener> Term<T> {
         }
         self.inactive_grid.reset();
         self.grid.cursor.single_shift = None;
+        self.grid.cursor.active_charset = Default::default();
         self.set_character_protection(false);
-        self.active_charset = Default::default();
         self.cursor_style = None;
         self.mouse_cursor_icon = None;
         self.selection = None;
@@ -2547,7 +2579,8 @@ impl<T: EventListener> Handler for Term<T> {
             return;
         }
 
-        let charset = self.grid.cursor.single_shift.take().unwrap_or(self.active_charset);
+        let charset =
+            self.grid.cursor.single_shift.take().unwrap_or(self.grid.cursor.active_charset);
         let c = self.grid.cursor.charsets[charset].map(c);
 
         // Move cursor to next line.
@@ -2614,6 +2647,9 @@ impl<T: EventListener> Handler for Term<T> {
             }
         }
 
+        self.scroll_region = Line(0)..Line(self.screen_lines() as i32);
+        self.scroll_columns = Column(0)..Column(self.columns());
+        self.goto(0, 0);
         self.mark_fully_damaged();
     }
 
@@ -2753,8 +2789,7 @@ impl<T: EventListener> Handler for Term<T> {
         }
 
         trace!("Reporting active keyboard mode");
-        let current_mode =
-            self.keyboard_mode_stack.last().unwrap_or(&KeyboardModes::NO_MODE).bits();
+        let current_mode = self.keyboard_mode().bits();
         let text = format!("\x1b[?{current_mode}u");
         self.event_proxy.send_event(Event::PtyWrite(text));
     }
@@ -2776,7 +2811,7 @@ impl<T: EventListener> Handler for Term<T> {
         }
 
         self.keyboard_mode_stack.push(mode);
-        self.set_keyboard_mode(mode.into(), KeyboardModesApplyBehavior::Replace);
+        self.apply_keyboard_mode();
     }
 
     #[inline]
@@ -2789,9 +2824,7 @@ impl<T: EventListener> Handler for Term<T> {
         let new_len = self.keyboard_mode_stack.len().saturating_sub(to_pop as usize);
         self.keyboard_mode_stack.truncate(new_len);
 
-        // Reload active mode.
-        let mode = self.keyboard_mode_stack.last().copied().unwrap_or(KeyboardModes::NO_MODE);
-        self.set_keyboard_mode(mode.into(), KeyboardModesApplyBehavior::Replace);
+        self.apply_keyboard_mode();
     }
 
     #[inline]
@@ -2800,7 +2833,18 @@ impl<T: EventListener> Handler for Term<T> {
             return;
         }
 
-        self.set_keyboard_mode(mode.into(), apply);
+        let active = self.keyboard_mode();
+        let mode = match apply {
+            KeyboardModesApplyBehavior::Replace => mode,
+            KeyboardModesApplyBehavior::Union => active.union(mode),
+            KeyboardModesApplyBehavior::Difference => active.difference(mode),
+        };
+        // The protocol changes the current entry, so a later push and pop returns to it.
+        match self.keyboard_mode_stack.last_mut() {
+            Some(current) => *current = mode,
+            None => self.keyboard_mode_stack.push(mode),
+        }
+        self.apply_keyboard_mode();
     }
 
     fn terminal_version(&mut self) {
@@ -2879,7 +2923,7 @@ impl<T: EventListener> Handler for Term<T> {
         while self.grid.cursor.point.column < right && count != 0 {
             count -= 1;
 
-            let c = self.grid.cursor.charsets[self.active_charset].map('\t');
+            let c = self.grid.cursor.charsets[self.grid.cursor.active_charset].map('\t');
             let cell = self.grid.cursor_cell();
             if cell.c() == ' ' {
                 cell.set_c(c);
@@ -3014,6 +3058,7 @@ impl<T: EventListener> Handler for Term<T> {
             && self.scroll_columns.contains(&self.grid.cursor.point.column)
         {
             self.scroll_down_relative(origin, lines);
+            self.carriage_return();
         }
     }
 
@@ -3029,6 +3074,7 @@ impl<T: EventListener> Handler for Term<T> {
             && self.scroll_columns.contains(&self.grid.cursor.point.column)
         {
             self.scroll_up_relative(origin, lines);
+            self.carriage_return();
         }
     }
 
@@ -3093,12 +3139,12 @@ impl<T: EventListener> Handler for Term<T> {
                 break;
             }
 
-            for i in (left..col.0).rev() {
-                if self.tabs[index::Column(i)] {
-                    col = index::Column(i);
-                    break;
-                }
-            }
+            // The left margin ends the search when no stop is left before it.
+            col = (left..col.0)
+                .rev()
+                .map(Column)
+                .find(|column| self.tabs[*column])
+                .unwrap_or(Column(left));
             self.grid.cursor.point.column = col;
         }
 
@@ -3137,7 +3183,7 @@ impl<T: EventListener> Handler for Term<T> {
     fn save_cursor_position(&mut self) {
         trace!("Saving cursor position");
 
-        self.grid.saved_cursor = self.grid.cursor.clone();
+        self.save_cursor();
     }
 
     #[inline]
@@ -3146,6 +3192,7 @@ impl<T: EventListener> Handler for Term<T> {
 
         self.damage_cursor();
         self.grid.cursor = self.grid.saved_cursor.clone();
+        self.mode.set(TermMode::ORIGIN, self.grid.cursor.origin_mode);
         self.damage_cursor();
     }
 
@@ -3219,6 +3266,67 @@ impl<T: EventListener> Handler for Term<T> {
         }
 
         self.colors[index] = None;
+    }
+
+    fn color_control(&mut self, fields: &[ColorControlField<'_>], terminator: &str) {
+        /// The whole palette, the special colors, and room for unknown names.
+        const MAX_REPLIES: usize = 512;
+        /// Longer than any name the protocol defines.
+        const MAX_UNKNOWN_NAME_BYTES: usize = 64;
+
+        /// One field of the reply; a color the application left alone is resolved by the window.
+        enum Reply {
+            Text(String),
+            Configured(String, usize),
+        }
+
+        let encode = |name: &str, color: Rgb| {
+            format!("{name}=rgb:{:02x}/{:02x}/{:02x}", color.r, color.g, color.b)
+        };
+
+        let mut replies = Vec::new();
+        for field in fields {
+            // The reply is text the application chose, so unknown names go back encoded.
+            let Some(index) = field.index else {
+                if field.name.len() <= MAX_UNKNOWN_NAME_BYTES {
+                    let name = Base64Unpadded.encode(field.name);
+                    replies.push(Reply::Text(format!("unknown={name}")));
+                }
+                continue;
+            };
+            let is_cursor = index == NamedColor::Cursor as usize;
+            match field.action {
+                ColorControlAction::Set(color) => self.set_color(index, color),
+                ColorControlAction::Reset => self.reset_color(index),
+                // Only the cursor can follow the content; it does so unless a color is set.
+                ColorControlAction::Dynamic if is_cursor => self.reset_color(index),
+                ColorControlAction::Dynamic => (),
+                ColorControlAction::Query => {
+                    let reverse_video = self.mode.contains(TermMode::REVERSE_VIDEO);
+                    let index = color::palette_index(index, reverse_video);
+                    // A known name is one of the protocol's keywords or a palette number.
+                    let name = String::from_utf8_lossy(field.name).into_owned();
+                    replies.push(match self.colors[index] {
+                        Some(color) => Reply::Text(encode(&name, color)),
+                        None if is_cursor => Reply::Text(format!("{name}=")),
+                        None => Reply::Configured(name, index),
+                    });
+                },
+            }
+        }
+
+        replies.truncate(MAX_REPLIES);
+        if replies.is_empty() {
+            return;
+        }
+        let terminator = terminator.to_owned();
+        self.event_proxy.send_event(Event::ColorReport(Arc::new(move |configured| {
+            let fields = replies.iter().map(|reply| match reply {
+                Reply::Text(text) => text.clone(),
+                Reply::Configured(name, index) => encode(name, configured(*index)),
+            });
+            format!("\x1b]21;{}{terminator}", fields.collect::<Vec<_>>().join(";"))
+        })));
     }
 
     fn shell_integration(&mut self, kind: &[u8], arguments: &[&[u8]]) {
@@ -3431,7 +3539,6 @@ impl<T: EventListener> Handler for Term<T> {
         if self.mode.contains(TermMode::ALT_SCREEN) {
             mem::swap(&mut self.grid, &mut self.inactive_grid);
         }
-        self.active_charset = Default::default();
         self.cursor_style = None;
         self.grid.reset();
         self.inactive_grid.reset();
@@ -3518,7 +3625,6 @@ impl<T: EventListener> Handler for Term<T> {
             Attr::Reverse => self.update_template_style(attrs(Flags::INVERSE, none)),
             Attr::CancelReverse => self.update_template_style(attrs(none, Flags::INVERSE)),
             Attr::Bold => self.update_template_style(attrs(Flags::BOLD, none)),
-            Attr::CancelBold => self.update_template_style(attrs(none, Flags::BOLD)),
             Attr::Dim => self.update_template_style(attrs(Flags::DIM, none)),
             Attr::CancelBoldDim => {
                 self.update_template_style(attrs(none, Flags::BOLD | Flags::DIM));
@@ -3622,6 +3728,11 @@ impl<T: EventListener> Handler for Term<T> {
             NamedPrivateMode::ColorSchemeReporting => {
                 self.mode.insert(TermMode::COLOR_SCHEME_REPORTING)
             },
+            NamedPrivateMode::InBandResize => {
+                // Every request to enable the mode is answered with the current size.
+                self.mode.insert(TermMode::IN_BAND_RESIZE);
+                self.report_resize();
+            },
         }
     }
 
@@ -3687,6 +3798,7 @@ impl<T: EventListener> Handler for Term<T> {
             NamedPrivateMode::ColorSchemeReporting => {
                 self.mode.remove(TermMode::COLOR_SCHEME_REPORTING)
             },
+            NamedPrivateMode::InBandResize => self.mode.remove(TermMode::IN_BAND_RESIZE),
         }
     }
 
@@ -3739,6 +3851,9 @@ impl<T: EventListener> Handler for Term<T> {
                 },
                 NamedPrivateMode::ColorSchemeReporting => {
                     self.mode.contains(TermMode::COLOR_SCHEME_REPORTING).into()
+                },
+                NamedPrivateMode::InBandResize => {
+                    self.mode.contains(TermMode::IN_BAND_RESIZE).into()
                 },
             },
             PrivateMode::Unknown(1016) => self.mode.contains(TermMode::SGR_PIXEL_MOUSE).into(),
@@ -3873,7 +3988,7 @@ impl<T: EventListener> Handler for Term<T> {
     #[inline]
     fn set_active_charset(&mut self, index: CharsetIndex) {
         trace!("Setting active charset {index:?}");
-        self.active_charset = index;
+        self.grid.cursor.active_charset = index;
     }
 
     #[inline]
@@ -6329,6 +6444,214 @@ mod tests {
         }
     }
 
+    /// Feed `input` split at every position, each time to a new 8x4 terminal.
+    ///
+    /// `check` sees the terminal and its replies, with 10x20 pixel cells, once per split.
+    fn at_every_split(input: &[u8], check: impl Fn(&Term<ReplyListener>, &[String])) {
+        for split in 0..=input.len() {
+            let listener = ReplyListener::default();
+            let replies = listener.0.clone();
+            let mut term = Term::new(Config::default(), &TermSize::new(8, 4), listener);
+            let mut parser: ansi::Processor = ansi::Processor::new();
+            term.advance(&mut parser, &input[..split]);
+            term.advance(&mut parser, &input[split..]);
+            let replies = replies.lock().unwrap().clone();
+            check(&term, &replies);
+        }
+    }
+
+    /// Resolves replies as a window would, keeping them in order.
+    #[derive(Clone, Default)]
+    struct ReplyListener(Arc<Mutex<Vec<String>>>);
+
+    impl EventListener for ReplyListener {
+        fn send_event(&self, event: Event) {
+            let window = crate::terminal::event::WindowSize {
+                num_lines: 4,
+                num_cols: 8,
+                cell_width: 10,
+                cell_height: 20,
+            };
+            let reply = match event {
+                Event::PtyWrite(text) => text,
+                Event::TextAreaSizeRequest(format) => format(window),
+                Event::ColorReport(format) => format(&|index| Rgb { r: index as u8, g: 0, b: 1 }),
+                _ => return,
+            };
+            self.0.lock().unwrap().push(reply);
+        }
+    }
+
+    fn cursor(term: &Term<ReplyListener>) -> (i32, usize) {
+        (term.grid.cursor.point.line.0, term.grid.cursor.point.column.0)
+    }
+
+    fn rows(term: &Term<ReplyListener>) -> Vec<String> {
+        let row = |line| term.grid[Line(line)].into_iter().map(Cell::c).collect::<String>();
+        (0..term.screen_lines() as i32).map(|line| row(line).trim_end().to_owned()).collect()
+    }
+
+    #[test]
+    fn line_feed_mode_returns_to_the_first_column() {
+        at_every_split(b"ab\ncd\x1b[20h\nef\x0b\x0cg\x1b[20l\nh", |term, _| {
+            // The last two line feeds scroll the first two rows away.
+            assert_eq!(rows(term), ["ef", "", "g", " h"]);
+            assert_eq!(term.grid[Line(-1)][Column(2)].c(), 'c', "LF kept the column before");
+        });
+    }
+
+    #[test]
+    fn insert_and_delete_lines_return_to_the_left_margin() {
+        at_every_split(b"ab\x1b[L", |term, _| assert_eq!(cursor(term), (0, 0)));
+        at_every_split(b"ab\x1b[M", |term, _| assert_eq!(cursor(term), (0, 0)));
+        at_every_split(b"\x1b[?69h\x1b[3;6s\x1b[2;5H\x1b[M", |term, _| {
+            assert_eq!(cursor(term), (1, 2));
+        });
+        // Outside the scrolling region nothing happens, the cursor included.
+        at_every_split(b"\x1b[1;2r\x1b[4;5H\x1b[L\x1b[M", |term, _| {
+            assert_eq!(cursor(term), (3, 4));
+        });
+    }
+
+    #[test]
+    fn back_tab_stops_at_the_left_margin_without_tab_stops() {
+        at_every_split(b"\x1b[3g\x1b[1;6H\x1b[Z", |term, _| assert_eq!(cursor(term), (0, 0)));
+        at_every_split(b"\x1b[3g\x1b[?69h\x1b[3;8s\x1b[1;6H\x1b[Z", |term, _| {
+            assert_eq!(cursor(term), (0, 2));
+        });
+    }
+
+    #[test]
+    fn alignment_test_resets_margins_and_homes_the_cursor() {
+        at_every_split(b"\x1b[?69h\x1b[2;4s\x1b[2;3r\x1b[?6h\x1b[2;2H\x1b#8", |term, _| {
+            assert_eq!(rows(term), vec!["EEEEEEEE".to_owned(); 4]);
+            assert_eq!(cursor(term), (0, 0));
+            assert_eq!(term.scroll_region, Line(0)..Line(4));
+            assert_eq!(term.scroll_columns, Column(0)..Column(8));
+        });
+    }
+
+    #[test]
+    fn saved_cursor_carries_origin_mode_and_charset_per_screen() {
+        // G1 line drawing and origin mode are saved, changed, and restored.
+        let input = b"\x1b[2;3r\x1b)0\x0e\x1b[?6h\x1b7\x0f\x1b[?6l\x1b8\x1b[?6$pq";
+        at_every_split(input, |term, replies| {
+            assert_eq!(replies, ["\x1b[?6;1$y"]);
+            assert_eq!(rows(term)[1], "─");
+        });
+        // A save on the alternate screen leaves the primary screen's save alone.
+        let input = b"\x1b[?6h\x1b7\x1b[?6l\x1b[?1049h\x1b7\x1b[?1049l\x1b8\x1b[?6$p";
+        at_every_split(input, |_, replies| assert_eq!(replies, ["\x1b[?6;2$y"]));
+        // Restoring without a save resets origin mode.
+        at_every_split(b"\x1b[?6h\x1b8\x1b[?6$p", |_, replies| {
+            assert_eq!(replies, ["\x1b[?6;2$y"]);
+        });
+    }
+
+    #[test]
+    fn keyboard_mode_query_reports_flags_that_were_set() {
+        // Set, add, push, pop, remove: each query matches the flags in effect.
+        let input = b"\x1b[=1u\x1b[?u\x1b[=4;2u\x1b[?u\x1b[>2u\x1b[?u\x1b[<u\x1b[?u\x1b[=1;3u\x1b[?u\x1b[<u\x1b[?u";
+        for split in 0..=input.len() {
+            let listener = ReplyListener::default();
+            let replies = listener.0.clone();
+            let config = Config { kitty_keyboard: true, ..Config::default() };
+            let mut term = Term::new(config, &TermSize::new(8, 4), listener);
+            let mut parser: ansi::Processor = ansi::Processor::new();
+            term.advance(&mut parser, &input[..split]);
+            term.advance(&mut parser, &input[split..]);
+            assert_eq!(
+                *replies.lock().unwrap(),
+                ["\x1b[?1u", "\x1b[?5u", "\x1b[?2u", "\x1b[?5u", "\x1b[?4u", "\x1b[?0u"]
+            );
+            assert!(!term.mode.intersects(TermMode::KITTY_KEYBOARD_PROTOCOL));
+        }
+    }
+
+    #[test]
+    fn in_band_resize_reports_on_every_enable_and_on_resize() {
+        let report = "\x1b[48;4;8;80;80t";
+        at_every_split(b"\x1b[?2048$p\x1b[?2048h\x1b[?2048h\x1b[?2048$p", |term, replies| {
+            assert_eq!(replies, ["\x1b[?2048;2$y", report, report, "\x1b[?2048;1$y"]);
+            assert!(term.mode.contains(TermMode::IN_BAND_RESIZE));
+        });
+        at_every_split(b"\x1b[?2048h\x1b[?2048l", |term, _| {
+            term.report_resize();
+            assert_eq!(term.event_proxy.0.lock().unwrap().len(), 1, "disabled mode stays silent");
+        });
+        at_every_split(b"\x1b[?2048h", |term, _| {
+            term.report_resize();
+            assert_eq!(*term.event_proxy.0.lock().unwrap(), [report, report]);
+        });
+    }
+
+    #[test]
+    fn color_control_answers_in_one_ordered_reply() {
+        let input = b"\x1b]21;1=?;foreground=#102030;foreground=?;cursor=?;bogus=?;background=?\x1b\\\x1b[5n";
+        at_every_split(input, |_, replies| {
+            assert_eq!(
+                replies,
+                [
+                    "\x1b]21;1=rgb:01/00/01;foreground=rgb:10/20/30;cursor=;unknown=Ym9ndXM;\
+                     background=rgb:01/00/01\x1b\\",
+                    "\x1b[0n"
+                ]
+            );
+        });
+        // Reset and dynamic undo a color; the terminator is echoed; no query means no reply.
+        let input =
+            b"\x1b]21;cursor=#ff0000;2=#ff0000\x07\x1b]21;cursor=;2\x07\x1b]21;cursor=?;2=?\x07";
+        at_every_split(input, |_, replies| {
+            assert_eq!(replies, ["\x1b]21;cursor=;2=rgb:02/00/01\x07"]);
+        });
+    }
+
+    #[test]
+    fn color_control_never_echoes_request_text() {
+        let name = "x".repeat(65);
+        let input = format!("\x1b]21;$(id)=?;{name}=?\x07");
+        at_every_split(input.as_bytes(), |_, replies| {
+            assert_eq!(replies, ["\x1b]21;unknown=JChpZCk\x07"]);
+        });
+    }
+
+    #[test]
+    fn color_control_follows_reverse_video() {
+        let input = b"\x1b[?5h\x1b]21;foreground=#102030\x07\x1b[?5l\x1b]21;background=?\x07";
+        at_every_split(input, |_, replies| {
+            assert_eq!(replies, ["\x1b]21;background=rgb:10/20/30\x07"]);
+        });
+    }
+
+    #[test]
+    fn termcap_answers_each_name_in_order() {
+        // cols, nope, lines, Tc
+        at_every_split(b"\x1bP+q636f6c73;6e6f7065;6c696e6573;5463\x1b\\", |_, replies| {
+            assert_eq!(
+                replies,
+                [
+                    "\x1bP1+r636f6c73=38\x1b\\",
+                    "\x1bP0+r6e6f7065\x1b\\",
+                    "\x1bP1+r6c696e6573=34\x1b\\",
+                    "\x1bP1+r5463\x1b\\",
+                ]
+            );
+        });
+    }
+
+    /// The strings XTGETTCAP reports are the ones the terminfo entry installs.
+    #[test]
+    fn termcap_strings_match_the_terminfo_entry() {
+        let source = include_str!("../../../extra/vivido.info");
+        let term = Term::new(Config::default(), &TermSize::new(8, 4), VoidListener);
+        for name in ["Ms", "Ss", "Se", "Smulx", "Setulc"] {
+            let value = term.termcap(name.as_bytes()).unwrap();
+            // terminfo escapes ESC, BEL, and `:`.
+            let escaped = value.replace(':', "\\:").replace('\x1b', "\\E").replace('\x07', "\\007");
+            assert!(source.contains(&format!("{name}={escaped},")), "{name}={escaped}");
+        }
+    }
+
     #[test]
     fn decrqss_reports_sgr_scroll_region_and_refuses_unknown_requests() {
         let size = TermSize::new(10, 20);
@@ -6417,8 +6740,11 @@ mod tests {
         assert_eq!(
             *replies.lock().unwrap(),
             vec![
-                "\x1bP1+r544e=787465726d2d76697669646f;524742=38;5463\x1b\\".to_owned(),
-                "\x1bP0+r\x1b\\".to_owned(),
+                "\x1bP1+r544e=787465726d2d76697669646f\x1b\\".to_owned(),
+                "\x1bP1+r524742=38\x1b\\".to_owned(),
+                "\x1bP1+r5463\x1b\\".to_owned(),
+                "\x1bP0+r756e6b6e6f776e\x1b\\".to_owned(),
+                "\x1bP0+r756e6b6e6f776e\x1b\\".to_owned(),
             ]
         );
     }

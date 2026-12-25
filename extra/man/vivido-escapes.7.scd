@@ -15,10 +15,12 @@ All whitespace in escape sequences is solely for formatting purposes and all
 relevant spaces are denoted as *SP*. The escape parameters are omitted for
 brevity.
 
-# C0 controls
+# C0 and C1 controls
 
 - *ENQ* (0x05) sends the configured `terminal.answerback` to the application.
   Set up to 20 UTF-8 bytes in the `[terminal]` table. The default is empty.
+- *IND* (0x84), *NEL* (0x85), *HTS* (0x88), and *RI* (0x8D) act like _ESC D_,
+  _ESC E_, _ESC H_, and _ESC M_.
 
 # ESC codes - ESC
 
@@ -132,7 +134,7 @@ brevity.
 :[ Modes: *4*, *20*
 |  _CSI ? h_
 :  Partial
-:[ Modes: *1*, *3*, *5*, *6*, *7*, *12*, *25*, *69*, *1000*, *1002*, *1004*, *1005*, *1006*, *1007*, *1042*, *1049*, *2004*, *2026*, *2031*
+:[ Modes: *1*, *3*, *5*, *6*, *7*, *12*, *25*, *69*, *1000*, *1002*, *1004*, *1005*, *1006*, *1007*, *1042*, *1049*, *2004*, *2026*, *2031*, *2048*
 |  _CSI I_
 :  Implemented
 :[
@@ -259,6 +261,9 @@ brevity.
 |  _OSC 12_
 :  Implemented
 :[
+|  _OSC 21_
+:  Partial
+:[ Kitty color protocol for *foreground*, *background*, *cursor*, and *0*-*255*
 |  _OSC 50_
 :  Implemented
 :[ Only *CursorShape* is supported
@@ -280,6 +285,9 @@ brevity.
 |  _OSC 133_
 :  Implemented
 :[ Shell prompt, input, and output marks with scrollback navigation and output selection
+|  _OSC 777_
+:  Implemented
+:[ Desktop notifications with *notify*;_title_;_body_
 
 # DCS (Device Control String) - ESC P
 
@@ -289,6 +297,9 @@ brevity.
 |  _DCS tmux; … ST_
 :  Implemented
 :[ Passthrough with doubled ESC bytes. Limited to 64 KiB decoded per envelope and four layers.
+|  _DCS + q_
+:  Implemented
+:[ Terminfo queries (XTGETTCAP). One reply for each name.
 |  _DCS = s_
 :  Rejected
 :[ _CSI ? 2026 h/l_ is used instead

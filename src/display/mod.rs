@@ -867,6 +867,14 @@ impl Display {
             self.damage_tracker.resize(new_size.screen_lines(), new_size.columns());
         }
 
+        let text_area = |size: &SizeInfo| {
+            let cell = (size.cell_width() as u32, size.cell_height() as u32);
+            (size.screen_lines(), size.columns(), cell)
+        };
+        if text_area(&self.size_info) != text_area(&new_size) {
+            terminal.report_resize();
+        }
+
         if new_size != self.size_info {
             self.invalidate_cached_scene();
             let renderer_update = self.pending_renderer_update.get_or_insert(Default::default());

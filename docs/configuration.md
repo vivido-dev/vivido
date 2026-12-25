@@ -368,7 +368,7 @@ blinking = "Off"
 |---|---|---|---|
 | `osc52` | `{ read, write }` | `{ read = "ask", write = "allow" }` | Whether programs may read and replace the clipboard through OSC 52; each is `allow`, `ask`, or `deny`. A missing key keeps its default. |
 | `paste_protection` | bool | `true` | Ask before pasting text with line breaks or control characters into a program that has not enabled bracketed paste. |
-| `osc_notifications` | bool | `true` | Allow OSC 9 and OSC 99 desktop notifications. |
+| `osc_notifications` | bool | `true` | Allow OSC 9, OSC 99, and OSC 777 desktop notifications. |
 | `progress` | bool | `true` | Show OSC 9;4 progress and activity reported by spinner titles. |
 | `notify_on_command_finish` | enum | `Never` | Signal when a slow shell command finishes: `Never`, `Unfocused`, or `Always`. |
 | `notify_on_command_finish_action` | `{ bell, notify }` | `{ bell = true, notify = false }` | How the finish signals: the normal bell, a desktop notification, or both. A missing key keeps its default. |
@@ -451,13 +451,15 @@ negotiated once when a producer connects.
 Dropping several files at once queues one path per file. Files that finish within the same frame
 are typed in the order they were dropped; a slow transfer types its path whenever it lands.
 
-Vivido accepts legacy iTerm2 notifications (`OSC 9 ; message ST`) and the core Kitty OSC 99
+Vivido accepts legacy iTerm2 notifications (`OSC 9 ; message ST`), urxvt notifications
+(`OSC 777 ; notify ; title ; body ST`), and the core Kitty OSC 99
 protocol for bounded title/body chunks, IDs, update/close, visibility policy, urgency, expiry,
 sound, focus-on-click, and capability queries. Platform-specific fields are advertised only when
 the desktop backend supports them. Icons, buttons, and callbacks into the PTY are not supported.
 
 ```sh
 printf '\033]9;Build complete\007'
+printf '\033]777;notify;Build;Complete\007'
 printf '\033]99;;Build complete\033\\'
 ```
 

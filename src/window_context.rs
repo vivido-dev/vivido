@@ -4320,6 +4320,7 @@ fn terminal_mode_names(mode: TermMode) -> Vec<&'static str> {
         (TermMode::REPORT_ALTERNATE_KEYS, "kitty_alternate_keys"),
         (TermMode::REPORT_ALL_KEYS_AS_ESC, "kitty_all_keys"),
         (TermMode::REPORT_ASSOCIATED_TEXT, "kitty_associated_text"),
+        (TermMode::IN_BAND_RESIZE, "in_band_resize"),
     ];
     modes.into_iter().filter_map(|(flag, name)| mode.contains(flag).then_some(name)).collect()
 }

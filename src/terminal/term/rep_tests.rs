@@ -35,7 +35,7 @@ fn assert_same(actual: &Term<Events>, expected: &Term<Events>) {
         // Cursor cells never hold extra content, so an empty row resolves them.
         let row = Row::default();
         let cells = (term.serialized_cell(&row, template), term.serialized_cell(&row, erase));
-        (cursor.point, cursor.charsets, cursor.input_needs_wrap, cells)
+        (cursor.point, cursor.charsets, cursor.active_charset, cursor.input_needs_wrap, cells)
     };
     for (a, b) in [(&actual.grid, &expected.grid), (&actual.inactive_grid, &expected.inactive_grid)]
     {
@@ -51,7 +51,6 @@ fn assert_same(actual: &Term<Events>, expected: &Term<Events>) {
         }
     }
     assert_eq!(actual.mode, expected.mode);
-    assert_eq!(actual.active_charset, expected.active_charset);
     assert_eq!(actual.scroll_region, expected.scroll_region);
     assert_eq!(actual.selection, expected.selection);
     assert_eq!(actual.damage.full, expected.damage.full);
