@@ -9,7 +9,7 @@ use winit::keyboard::ModifiersState;
 
 use crate::terminal::grid::{BidirectionalIterator, Dimensions};
 use crate::terminal::index::{Boundary, Column, Direction, Line, Point};
-use crate::terminal::term::cell::Hyperlink;
+use crate::terminal::term::cell::{Flags, Hyperlink};
 use crate::terminal::term::search::{Match, RegexIter, RegexSearch};
 use crate::terminal::term::{Term, TermMode};
 
@@ -88,12 +88,11 @@ impl HintState {
         // Add visible regex matches.
         if let Some(regex) = hint.content.regex.as_ref() {
             regex.with_compiled(|regex| {
-                let matches = visible_regex_match_iter(term, regex);
+                let matches = visible_hint_matches(term, regex);
 
                 // Apply post-processing and search for sub-matches if necessary.
                 if hint.post_processing {
-                    let mut matches = matches.collect::<Vec<_>>();
-                    self.matches.extend(matches.drain(..).flat_map(|rm| {
+                    self.matches.extend(matches.into_iter().flat_map(|rm| {
                         HintPostProcessor::new(term, regex, rm).collect::<Vec<_>>()
                     }));
                 } else {
@@ -248,8 +247,9 @@ impl HintMatch {
         let bounds = regex.with_compiled(|regex| {
             regex_match_at(term, *self.bounds.start(), regex, self.hint.post_processing)
         })??;
+        // Matches never contain a linebreak of their own, only those between joined URL rows.
         (bounds == self.bounds)
-            .then(|| term.bounds_to_string(*bounds.start(), *bounds.end()).into())
+            .then(|| term.bounds_to_string(*bounds.start(), *bounds.end()).replace('\n', "").into())
     }
 }
 
@@ -335,6 +335,94 @@ pub fn visible_regex_match_iter<'a, T>(
         .take_while(move |rm| rm.start().line <= viewport_end)
 }
 
+/// Collect the visible regex matches of a hint, joining URLs split across rows.
+///
+/// Applications which wrap text themselves, and multiplexers which drop OSC 8, leave a long URL as
+/// separate rows without any soft-wrap marker. See [`joined_url_end`] for what is joined.
+fn visible_hint_matches<T>(term: &Term<T>, regex: &mut RegexSearch) -> Vec<Match> {
+    let viewport_start = Line(-(term.grid().display_offset() as i32));
+    let viewport_end = viewport_start + term.bottommost_line();
+
+    // Include rows above the viewport which a visible URL might have started on.
+    let topmost = term.topmost_line().max(viewport_start - MAX_SEARCH_LINES);
+    let mut start = Point::new(viewport_start, Column(0));
+    while start.line > topmost
+        && is_url_char(term.grid()[start].c())
+        && is_url_char(term.grid()[start.line - 1i32][term.last_column()].c())
+    {
+        start.line -= 1i32;
+    }
+    start = term.line_search_left(start);
+    start.line = start.line.max(topmost);
+
+    let mut end = term.line_search_right(Point::new(viewport_end, Column(0)));
+    end.line = end.line.min(viewport_end + MAX_SEARCH_LINES);
+
+    let matches = RegexIter::new(start, end, Direction::Right, term, regex)
+        .take_while(|rm| rm.start().line <= viewport_end)
+        .collect::<Vec<_>>();
+
+    let mut joined: Vec<Match> = Vec::with_capacity(matches.len());
+    for (i, regex_match) in matches.iter().enumerate() {
+        // Skip matches inside the continuation of a previous URL.
+        if joined.last().is_some_and(|previous| previous.end() >= regex_match.start()) {
+            continue;
+        }
+
+        let end = joined_url_end(term, regex_match, &matches[i + 1..]);
+        joined.push(*regex_match.start()..=end);
+    }
+
+    joined.retain(|rm| rm.end().line >= viewport_start);
+    joined
+}
+
+/// Find the end of a URL match, following it across rows without a soft-wrap marker.
+///
+/// A URL continues on the next row only if it fills its own row to the last column, and the next
+/// row starts with URL text which is not itself a match in `following`. That text must fill the
+/// row or be the only thing on it, since prose below a URL usually has more than one word.
+fn joined_url_end<T>(term: &Term<T>, regex_match: &Match, following: &[Match]) -> Point {
+    let grid = term.grid();
+    let last_column = term.last_column();
+    let mut end = *regex_match.end();
+
+    if end.column != last_column
+        || !term.bounds_to_string(*regex_match.start(), end).contains("://")
+    {
+        return end;
+    }
+
+    // Joined rows must belong to the same OSC 8 hyperlink, or to none at all.
+    let hyperlink = term.hyperlink(&grid[end]);
+
+    let last_line = term.bottommost_line().min(end.line + MAX_SEARCH_LINES);
+    while end.column == last_column && end.line < last_line {
+        let soft_wrapped = grid[end].layout().contains(Flags::WRAPLINE);
+        let row_start = Point::new(end.line + 1i32, Column(0));
+        let row = &grid[row_start.line];
+
+        let length = (0..term.columns()).take_while(|i| is_url_char(row[Column(*i)].c())).count();
+        let rest_blank = (length..term.columns()).all(|i| matches!(row[Column(i)].c(), ' ' | '\t'));
+        if length == 0
+            || !(soft_wrapped || rest_blank)
+            || following.iter().any(|rm| *rm.start() == row_start)
+            || term.hyperlink(&grid[row_start]) != hyperlink
+        {
+            break;
+        }
+
+        end = Point::new(row_start.line, Column(length - 1));
+    }
+
+    end
+}
+
+/// Whether a character may appear in a URL, according to RFC 3986.
+fn is_url_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || "-._~:/?#[]@!$&'()*+,;=%".contains(c)
+}
+
 /// Iterate over all visible hyperlinks, yanking only unique ones.
 pub fn visible_unique_hyperlinks_iter<T>(term: &Term<T>) -> impl Iterator<Item = Match> + '_ {
     let mut display_iter = term.grid().display_iter().peekable();
@@ -379,7 +467,8 @@ fn regex_match_at<T>(
     regex: &mut RegexSearch,
     post_processing: bool,
 ) -> Option<Match> {
-    let regex_match = visible_regex_match_iter(term, regex).find(|rm| rm.contains(&point))?;
+    let regex_match =
+        visible_hint_matches(term, regex).into_iter().find(|rm| rm.contains(&point))?;
 
     // Apply post-processing and search for sub-matches if necessary.
     if post_processing {
@@ -737,6 +826,75 @@ mod tests {
             unique_hyperlinks.next()
         );
         assert_eq!(None, unique_hyperlinks.next());
+    }
+
+    /// Text of the default hint at a point, as passed to the launcher.
+    fn hint_text(term: &Term<impl Sized>, line: i32, column: usize) -> Option<String> {
+        let point = Point::new(Line(line), Column(column));
+        let config = UiConfig::default();
+        let hint = highlighted_at(term, &config, point, ModifiersState::empty())?;
+        hint.text(term).map(Cow::into_owned)
+    }
+
+    #[test]
+    fn url_split_by_application_opens_whole() {
+        let term = mock_term(
+            "Visit:\r\nhttps://a.example/?x=1\r\n&y=2%3Aabc+def&zzzzzzz\r\n&s=../q\r\nDone now",
+        );
+        let url = "https://a.example/?x=1&y=2%3Aabc+def&zzzzzzz&s=../q";
+        for (line, column) in [(1, 0), (1, 21), (2, 3), (3, 0), (3, 5)] {
+            assert_eq!(hint_text(&term, line, column).as_deref(), Some(url), "{line}:{column}");
+        }
+        assert_eq!(hint_text(&term, 4, 0), None);
+
+        // Keyboard hints offer the URL once.
+        let mut state = HintState::new("ab");
+        state.start(UiConfig::default().hints.enabled[0].clone());
+        state.update_matches(&term);
+        assert_eq!(state.matches().len(), 1);
+    }
+
+    #[test]
+    fn split_url_opens_whole_when_scrolled() {
+        use crate::terminal::grid::Scroll;
+        use crate::terminal::vvte::ansi::Processor;
+
+        let config = crate::terminal::term::Config::default();
+        let size = crate::terminal::term::test::TermSize::new(12, 2);
+        let mut term = Term::new(config, &size, crate::terminal::event::VoidListener);
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut term, b"https://a.bc\r\n/123456789ab\r\n/end\r\n\r\nx");
+
+        term.scroll_display(Scroll::Delta(1));
+        assert_eq!(hint_text(&term, -1, 0).as_deref(), Some("https://a.bc/123456789ab/end"));
+        term.scroll_display(Scroll::Delta(2));
+        assert_eq!(hint_text(&term, -3, 0).as_deref(), Some("https://a.bc/123456789ab/end"));
+    }
+
+    #[test]
+    fn unrelated_rows_do_not_join_url() {
+        for next in ["https://b.example", "two words", " indented", "", "\u{2502}"] {
+            let term = mock_term(&format!("https://a.example/path\r\n{next}"));
+            assert_eq!(hint_text(&term, 0, 0).as_deref(), Some("https://a.example/path"), "{next}");
+        }
+
+        // A URL which ends before the last column is complete.
+        let term = mock_term("https://a.example\r\nword\r\n----------------------");
+        assert_eq!(hint_text(&term, 0, 0).as_deref(), Some("https://a.example"));
+    }
+
+    #[test]
+    fn hyperlink_does_not_join_following_row() {
+        let mut term = mock_term("https://a.example\r\nword");
+        term.goto(0, 0);
+        term.set_hyperlink(Some(Hyperlink::new(Some("1"), String::from("target:x")).into()));
+        "https://a.example".chars().for_each(|c| term.input(c));
+
+        let config = UiConfig::default();
+        let mut state = HintState::new("ab");
+        state.start(config.hints.enabled[0].clone());
+        let hint = state.keyboard_input(&term, 'a').unwrap();
+        assert_eq!(hint.text(&term).as_deref(), Some("target:x"));
     }
 
     #[test]

@@ -545,6 +545,10 @@ application, hold Command on macOS or Ctrl+Shift on Linux and Windows while clic
 A nonempty `mouse.mods` selects the chord explicitly. Ctrl alone remains reserved for block
 selection when the terminal owns the mouse. Dragging cancels link activation.
 
+A URL that an application or multiplexer broke at the right edge of the terminal is matched as one
+link: it must fill its row, and the next row must start with URL text that fills the row or stands
+alone on it.
+
 ```toml
 [hints]
 alphabet = "jfkdls;ahgurieowpq"
