@@ -869,7 +869,7 @@ impl Processor {
         }
         // Block until the scheduler's next deadline, then drain everything already queued so
         // a burst of PTY output costs one pass rather than one pass per event.
-        match events.recv_timeout(self.headless_wait().min(max_wait)) {
+        match events.recv_timeout(self.headless_wait(headless).min(max_wait)) {
             Ok(event) => self.on_user_event(handle, event),
             Err(mpsc::RecvTimeoutError::Timeout) => (),
             // Every sender is gone, so nothing can wake this loop again.
@@ -905,7 +905,7 @@ impl Processor {
     }
 
     /// How long the headless loop may block before it must run again.
-    fn headless_wait(&mut self) -> Duration {
+    fn headless_wait(&mut self, headless: &HeadlessLoop) -> Duration {
         let scheduled = self.scheduler.update();
 
         // A window waiting to draw must not be held up by an idle scheduler. Wake at the frame
@@ -930,7 +930,7 @@ impl Processor {
 
         match deadline {
             Some(deadline) => deadline.saturating_duration_since(Instant::now()),
-            None => HEADLESS_IDLE_WAIT,
+            None => headless.idle_wait,
         }
     }
 
@@ -5543,6 +5543,7 @@ pub struct EventSinkClosed;
 /// State owned by [`Processor::run_headless`] in place of winit's `ActiveEventLoop`.
 pub struct HeadlessLoop {
     exiting: Cell<bool>,
+    idle_wait: Duration,
     /// Geometry every headless window is created at.
     size: PhysicalSize<u32>,
     scale_factor: f64,
@@ -5551,7 +5552,16 @@ pub struct HeadlessLoop {
 impl HeadlessLoop {
     /// Create headless loop state with physical dimensions and display scale.
     pub fn new(size: PhysicalSize<u32>, scale_factor: f64) -> Self {
-        Self { exiting: Cell::new(false), size, scale_factor }
+        Self { exiting: Cell::new(false), idle_wait: HEADLESS_IDLE_WAIT, size, scale_factor }
+    }
+
+    /// Set the fallback wait when there is no scheduled work. Embedders using a
+    /// longer wait should send a host wakeup for input, state changes and shutdown.
+    /// Events, redraws, timers and per-pump limits still take precedence.
+    #[must_use]
+    pub fn with_idle_wait(mut self, idle_wait: Duration) -> Self {
+        self.idle_wait = idle_wait;
+        self
     }
 
     /// Whether this loop has been asked to exit.
@@ -8323,6 +8333,24 @@ mod exit_wait_tests {
     fn headless_processor() -> Processor {
         let (proxy, _receiver) = EventSink::headless();
         Processor::new_headless(UiConfig::default(), CliOptions::default(), proxy)
+    }
+
+    #[test]
+    fn embedded_idle_wait_leaves_other_loops_and_scheduled_work_alone() {
+        let mut processor = headless_processor();
+        let size = PhysicalSize::new(80, 24);
+        let host = HeadlessLoop::new(size, 1.0).with_idle_wait(Duration::from_secs(2));
+        let standalone = HeadlessLoop::new(size, 1.0);
+        assert_eq!(processor.headless_wait(&host), Duration::from_secs(2));
+        assert_eq!(processor.headless_wait(&standalone), HEADLESS_IDLE_WAIT);
+        let delay = Duration::from_millis(500);
+        processor.scheduler.schedule(
+            Event::new(EventType::HostWakeup, None),
+            delay,
+            false,
+            TimerId::new(Topic::Frame, WindowId::dummy()),
+        );
+        assert!(processor.headless_wait(&host) <= delay);
     }
 
     fn loop_handle() -> LoopHandle<'static> {
