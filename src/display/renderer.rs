@@ -1041,6 +1041,14 @@ impl SceneRenderer {
         Ok(true)
     }
 
+    #[cfg(all(windows, feature = "test-util"))]
+    pub(super) fn profile_completion(&self, marker: u16) {
+        self.queue.on_submitted_work_done(move || {
+            super::windows_profile::record("gpu-observed", marker);
+        });
+        super::windows_profile::poll(&self.device);
+    }
+
     /// Borrow the current embedded frame, when available.
     pub fn embedded_frame(&self) -> Option<EmbeddedFrame<'_>> {
         (self.has_rendered_frame && !self.gpu_health.failed()).then_some(EmbeddedFrame {

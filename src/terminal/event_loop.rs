@@ -1031,9 +1031,9 @@ mod terminal_reply_tests {
 
     fn expect_reply(receiver: &Receiver<Msg>, expected: &[u8]) {
         let reply = receiver.try_recv().unwrap();
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let Msg::TerminalReply(bytes) = reply else { panic!("expected terminal reply") };
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         let Msg::Input { bytes, completion: None } = reply else {
             panic!("expected terminal reply")
         };

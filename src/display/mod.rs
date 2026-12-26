@@ -73,6 +73,8 @@ pub mod text;
 pub mod vector;
 /// Window types and operations.
 pub mod window;
+#[cfg(all(windows, feature = "test-util"))]
+pub mod windows_profile;
 
 mod bell;
 mod corners;
@@ -968,6 +970,8 @@ impl Display {
         let mouse_reporting = terminal.mode().intersects(TermMode::MOUSE_MODE);
         #[cfg(all(target_os = "macos", feature = "test-util"))]
         let marker = animation_profile::sample(&terminal);
+        #[cfg(all(windows, feature = "test-util"))]
+        let marker = windows_profile::sample(&terminal);
         let snapshot = content::Snapshot::capture(
             &terminal,
             &mut self.snapshot_cells,
@@ -1021,6 +1025,8 @@ impl Display {
                 crate::performance::presented(&mut self.perf_last_frame);
                 #[cfg(all(target_os = "macos", feature = "test-util"))]
                 animation_profile::submitted(marker);
+                #[cfg(all(windows, feature = "test-util"))]
+                windows_profile::submitted(marker, &size_info, &self.scene_renderer);
                 self.window.did_present();
             }
             self.vivid_frame_requested = false;
@@ -1296,6 +1302,8 @@ impl Display {
             crate::performance::presented(&mut self.perf_last_frame);
             #[cfg(all(target_os = "macos", feature = "test-util"))]
             animation_profile::submitted(marker);
+            #[cfg(all(windows, feature = "test-util"))]
+            windows_profile::submitted(marker, &size_info, &self.scene_renderer);
             self.window.did_present();
         }
 
@@ -3118,10 +3126,17 @@ mod tests {
         assert_eq!(run.text, "مر");
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     #[test]
     fn terminal_paints_missing_emoji_marks_in_the_original_cell() {
-        let mut text = super::TextSystem::new(crate::config::font::Font::default());
+        check_emoji_marks(crate::config::font::Font::default());
+        #[cfg(windows)]
+        check_emoji_marks(toml::from_str("[normal]\nfamily = 'Cascadia Mono'").unwrap());
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    fn check_emoji_marks(font: crate::config::font::Font) {
+        let mut text = super::TextSystem::new(font);
         let size = super::SizeInfo::new(200.0, 60.0, 20.0, 40.0, 0.0, 0.0, false);
         for marks in [
             vec!['\u{301}'],
@@ -3146,7 +3161,7 @@ mod tests {
             );
             assert!(
                 row.encoding().resources.glyphs.iter().any(|g| g.x == 40.0),
-                "following X shifted"
+                "following X shifted for {marks:?}"
             );
             for scene in [cursor, row] {
                 let resources = &scene.encoding().resources;
@@ -3158,7 +3173,7 @@ mod tests {
                 );
                 if marks.contains(&'\u{93c}') {
                     // The acute and Devanagari nukta need separate secondary faces
-                    // on macOS. Check both are actually painted over the emoji.
+                    // here. Check both are actually painted over the emoji.
                     let faces: Vec<_> = resources
                         .glyph_runs
                         .iter()
