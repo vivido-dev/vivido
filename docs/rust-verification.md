@@ -82,8 +82,9 @@ Remove-Item Env:VIVIDO_OVERLAY_FRAME_BUDGET_US
 
 ## Publishing
 
-Publish local path dependencies before Vivido. In particular, Vivido requires `vvte` 0.15.2 or
-later for its APC and cell-size callbacks. Cargo removes dependency paths from the published
+Publish local path dependencies before Vivido: `vvte` from its own directory, and `vivid_sdk`
+with its companion crates through `vivid_sdk/scripts/publish_crates.py`. Raise a dependency's
+version whenever its source has changed since its last release. Cargo removes dependency paths from the published
 manifest, so a successful local build does not verify the registry version. From `vvte/`, run
 `cargo publish --dry-run` and publish that release first; then run `cargo publish --dry-run`
 from `vivido/` to verify the packaged crate against crates.io dependencies.
