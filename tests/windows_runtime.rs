@@ -3,6 +3,18 @@
 use std::fs;
 use std::path::Path;
 
+#[path = "../build/cargo_output.rs"]
+mod cargo_output;
+
+#[test]
+fn runtime_staging_handles_both_cargo_package_layouts() {
+    let profile = Path::new("build/target/x86_64-pc-windows-msvc/release");
+    for suffix in ["build/vivido-0123456789abcdef/out", "build/vivido/0123456789abcdef/out"] {
+        assert_eq!(cargo_output::profile_directory(&profile.join(suffix)), Some(profile));
+    }
+    assert_eq!(cargo_output::profile_directory(Path::new("target/debug/vivido/out")), None);
+}
+
 #[test]
 fn cargo_build_stages_native_runtimes_beside_vivido() {
     let binary = Path::new(env!("CARGO_BIN_EXE_vivido"));

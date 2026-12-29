@@ -23,9 +23,14 @@ pub(super) struct Runtime {
 
 impl Runtime {
     pub(super) fn load() -> io::Result<Self> {
+        #[cfg(not(test))]
         let executable = std::env::current_exe()?;
+        #[cfg(not(test))]
         let directory =
             executable.parent().ok_or_else(|| io::Error::other("executable has no directory"))?;
+        #[cfg(test)]
+        let directory = std::path::Path::new(env!("VIVIDO_TEST_CONPTY_DIR"));
+
         let dll = directory.join("conpty.dll");
         if !directory.join("OpenConsole.exe").is_file() {
             return Err(io::Error::other(

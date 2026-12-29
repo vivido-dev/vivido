@@ -3,6 +3,9 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[path = "cargo_output.rs"]
+mod cargo_output;
+
 pub fn configure() {
     for variable in [
         "VCPKG_ROOT",
@@ -39,6 +42,8 @@ fn stage_conpty_runtime() {
     };
     let source = Path::new("windows/conpty").join(architecture);
     let profile = cargo_profile_directory();
+    // Unit-test binaries can live in per-target directories outside the shared deps directory.
+    println!("cargo:rustc-env=VIVIDO_TEST_CONPTY_DIR={}", profile.display());
     for name in ["conpty.dll", "OpenConsole.exe"] {
         let source = source.join(name);
         println!("cargo:rerun-if-changed={}", source.display());
@@ -260,10 +265,7 @@ fn has_dxc_runtime(directory: &Path) -> bool {
 
 fn cargo_profile_directory() -> PathBuf {
     let out_directory = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo did not set OUT_DIR"));
-    out_directory
-        .ancestors()
-        .nth(3)
-        .filter(|path| path.join("build").is_dir())
+    cargo_output::profile_directory(&out_directory)
         .unwrap_or_else(|| panic!("unexpected Cargo OUT_DIR layout: {}", out_directory.display()))
         .to_owned()
 }

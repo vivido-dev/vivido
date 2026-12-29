@@ -4,10 +4,24 @@
 
 // Rust guideline compliant 2026-10-07
 use std::io::{ErrorKind, Read};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use vivido::terminal::event::WindowSize;
 use vivido::terminal::tty::{self, EventedReadWrite, Options, Shell};
+
+// Integration tests link the production loader, which only opens an app-local ConPTY pair.
+fn stage_test_conpty() {
+    let profile = Path::new(env!("VIVIDO_TEST_CONPTY_DIR"));
+    let executable = std::env::current_exe().unwrap();
+    let directory = executable.parent().unwrap();
+    if directory == profile || directory == profile.join("deps") {
+        return; // Already staged by the build script.
+    }
+    for name in ["conpty.dll", "OpenConsole.exe"] {
+        std::fs::copy(profile.join(name), directory.join(name)).unwrap();
+    }
+}
 
 fn probe_pty() -> tty::Pty {
     let options = Options {
@@ -28,6 +42,7 @@ fn probe_pty() -> tty::Pty {
 
 #[test]
 fn kitty_apc_survives_conpty_and_another_pty_closing() {
+    stage_test_conpty();
     // Both clients reuse image id 7. Closing one owner must leave the other owner
     // and its loaded console runtime intact.
     let first = probe_pty();
