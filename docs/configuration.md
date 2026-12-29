@@ -743,7 +743,7 @@ What you interact with instead is the environment Vivido sets for programs it la
   Ordinary OpenSSH sessions in shared mode carry the terminal and Vivid traffic together.
 
 For remote display, use the bundled `vvssh` wrapper rather than plain `ssh`, which does not forward
-the media endpoint. See `docs/vivi-over-ssh.md`.
+the media endpoint. See `docs/vyu-over-ssh.md`.
 
 Rendering backend is fixed per platform and not configurable: Metal on macOS, DirectX 12 on
 Windows, Vulkan on Linux (Wayland only).

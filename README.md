@@ -103,7 +103,7 @@ Vivido is the center of a family of tools built on
 | Tool | Repo | Summary |
 |---|---|---|
 | vvmux | [vivido-dev/vvmux](https://github.com/vivido-dev/vvmux) | Detachable terminal multiplexer; panes, scrollback, and live media survive detach |
-| Vivi | [vivido-dev/vivi](https://github.com/vivido-dev/vivi) | Image viewer and media player: inspect or submit images, encoded video, and audio with flow control and keyframe recovery |
+| Vyu | [vivido-dev/vivi](https://github.com/vivido-dev/vivi) | Image viewer and media player: inspect or submit images, encoded video, and audio with flow control and keyframe recovery |
 | vvrd | [vivido-dev/vvrd](https://github.com/vivido-dev/vvrd) | Full-screen PDF/EPUB/Markdown/Mermaid/Office document reader with a retained viewport |
 | vrowser | [vivido-dev/vrowser](https://github.com/vivido-dev/vrowser) | Browser inside terminal with video and audio support |
 | vvpaint | [vivido-dev/vvpaint](https://github.com/vivido-dev/vvpaint) | MSPaint inside terminal on Vivid protocol |

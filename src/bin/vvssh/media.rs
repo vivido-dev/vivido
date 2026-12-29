@@ -3,7 +3,7 @@
 //! Each lane is its own SSH connection holding one remote socket forward. Started once and left
 //! alone, a lane that drops (a NAT timeout, a network change, a restarted sshd) leaves the
 //! interactive session alive but with a remote socket that refuses connections, so every nested
-//! producer — `vivi`, `vvrd`, anything in a `vvmux` pane — sees `Connection refused` and shows
+//! producer — `vyu`, `vvrd`, anything in a `vvmux` pane — sees `Connection refused` and shows
 //! nothing for the rest of the session. This restarts a lane that ended until the session does.
 
 use std::ffi::OsString;

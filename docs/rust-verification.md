@@ -34,7 +34,7 @@ Vivido itself builds successfully.
 From PowerShell in `vivido/`, refresh the prerequisites:
 
 ```powershell
-cargo build --manifest-path ../vivi/Cargo.toml --bin vivi
+cargo build --manifest-path ../vyu/Cargo.toml --bin vyu
 cargo build --manifest-path ../vvmux/Cargo.toml --bin vvmux
 Push-Location ../vivid_sdk
 # Requires the SDK's existing virtualenv with maturin and installed npm dependencies.
@@ -58,8 +58,8 @@ cargo build --manifest-path ../vivid_sdk/lua-bindings/Cargo.toml
 Copy-Item ../vivid_sdk/lua-bindings/target/debug/vivid_sdk.dll ../vivid_sdk/lua/vivid_sdk.dll
 ```
 
-Use `VIVI_TEST_BIN` and `VVMUX_TEST_BIN` for other executable locations, and
-`VIVI_TEST_MEDIA` for a sufficiently long AV1/Opus fixture instead of the default
+Use `VYU_TEST_BIN` and `VVMUX_TEST_BIN` for other executable locations, and
+`VYU_TEST_MEDIA` for a sufficiently long AV1/Opus fixture instead of the default
 `../medias/under_attack.webm`. `VIVID_OVERLAY_TEST_PYTHON` selects another Python
 environment with the current native extension installed.
 

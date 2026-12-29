@@ -69,7 +69,7 @@ Vivido 是构建在
 | 工具 | 仓库 | 简介 |
 |---|---|---|
 | vvmux | [vivido-dev/vvmux](https://github.com/vivido-dev/vvmux) | 可分离的终端复用器；面板、回滚缓冲和实时媒体在分离后依然保留 |
-| Vivi | [vivido-dev/vivi](https://github.com/vivido-dev/vivi) | 图像查看器和媒体播放器：以流量控制和关键帧恢复能力查看或提交图像、编码视频和音频 |
+| Vyu | [vivido-dev/vivi](https://github.com/vivido-dev/vivi) | 图像查看器和媒体播放器：以流量控制和关键帧恢复能力查看或提交图像、编码视频和音频 |
 | vvrd | [vivido-dev/vvrd](https://github.com/vivido-dev/vvrd) | 全屏 PDF/EPUB/Markdown/Mermaid/Office 文档阅读器，带保留视口 |
 | vrowser | [vivido-dev/vrowser](https://github.com/vivido-dev/vrowser) | 终端内的浏览器，支持视频和音频 |
 | vvpaint | [vivido-dev/vvpaint](https://github.com/vivido-dev/vvpaint) | 终端内基于 Vivid 协议的"画图" |

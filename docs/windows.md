@@ -106,15 +106,15 @@ For a single command, `TERM=xterm-256color <command>` is also a safe temporary w
 
 ### Vivido tools inside WSL
 
-The command-line tools the installer puts in `%LOCALAPPDATA%\Programs\Vivido` — `vvssh`, `vivi`,
+The command-line tools the installer puts in `%LOCALAPPDATA%\Programs\Vivido` — `vvssh`, `vyu`,
 `vvrd`, `vvmux`, and the rest — are Windows executables. They work in Vivido PowerShell tabs but
 **are not available in WSL**: WSL does not put that directory on its Linux `PATH`, and Linux
-programs such as `vivi` must be Linux builds to talk to Vivido from a WSL shell.
+programs such as `vyu` must be Linux builds to talk to Vivido from a WSL shell.
 
 To use them in WSL, install Linux builds with Cargo inside each distribution you use:
 
 ```sh
-cargo install --locked vivi vvrd vvmux
+cargo install --locked vyu vvrd vvmux
 cargo install --locked vivido   # provides vvssh
 ```
 
@@ -131,7 +131,7 @@ the entry is installed in WSL, copy it to a remote host with:
 infocmp -x vivido | ssh remote-host tic -x -
 ```
 
-Use `vvssh` instead of plain `ssh` when you want remote `vivi` media to show in your Vivido window.
+Use `vvssh` instead of plain `ssh` when you want remote `vyu` media to show in your Vivido window.
 `vvssh` also falls back to `xterm-256color` for remote shells whose host lacks the `vivido` entry.
 Inside WSL you need a Linux build of `vvssh`; see
 [Vivido tools inside WSL](#vivido-tools-inside-wsl).
@@ -139,7 +139,7 @@ Inside WSL you need a Linux build of `vvssh`; see
 ## Media from WSL
 
 Vivido exports its per-window Vivid discovery values into WSL through `WSLENV`, so a Linux build of
-`vivi` (or another Vivid producer) running in WSL can display images, video, and audio in the native
+`vyu` (or another Vivid producer) running in WSL can display images, video, and audio in the native
 Windows Vivido window. Install that Linux build as described in
 [Vivido tools inside WSL](#vivido-tools-inside-wsl). If playback reports
 `Connection refused (os error 111)`, see [troubleshooting WSL media connections](WSL.md).
@@ -155,7 +155,7 @@ Keep in mind:
 - The system ConPTY can strip APC control strings. Vivido ships a pinned Microsoft runtime
   that forwards Kitty graphics; see `windows/conpty/README.md`. For compatibility with other
   Windows console hops, Vivid producers still use a printable anchor marker that
-  Vivido authenticates and removes (`VIVID_ANCHOR_TRANSPORT=conpty`). Current `vivi` builds handle
+  Vivido authenticates and removes (`VIVID_ANCHOR_TRANSPORT=conpty`). Current `vyu` builds handle
   this; APC-only producers cannot place media across console hops that discard those anchors.
 - Only programs started from a Vivido window inherit these values. A WSL shell started from Windows
   Terminal, or a `wsl.exe` launched outside Vivido, has no Vivid endpoint.
@@ -166,7 +166,7 @@ Keep in mind:
   PowerShell 7 LTS when missing, provisions WSL with Ubuntu, and installs Vivido. The standalone
   `Vivido-X.Y.Z-x64.msi` assumes PowerShell 7 and WSL are already present; use it on managed
   machines.
-- **Per-user install.** `vivido`, `vivi`, `vvmux`, and `vvssh` go to
+- **Per-user install.** `vivido`, `vyu`, `vvmux`, and `vvssh` go to
   `%LOCALAPPDATA%\Programs\Vivido`, which is added to your user `PATH`. Open a new terminal after
   installing so the updated `PATH` and `WSLENV` take effect.
 - **SmartScreen.** See [SmartScreen warning when installing](#smartscreen-warning-when-installing).
@@ -205,9 +205,9 @@ The config file is yours: repair, upgrade, and uninstall never overwrite or dele
 ## Running ignored acceptance tests
 
 From a checkout, `cargo test -- --ignored --test-threads=1` exercises real GPU, audio,
-ConPTY, and language-binding integrations. Build the sibling `vivi` and `vvmux` projects
-and provide `medias/under_attack.webm` (or set `VIVI_TEST_BIN`, `VVMUX_TEST_BIN`, and
-`VIVI_TEST_MEDIA`). The overlay test also needs the SDK's Python virtual environment,
+ConPTY, and language-binding integrations. Build the sibling `vyu` and `vvmux` projects
+and provide `medias/under_attack.webm` (or set `VYU_TEST_BIN`, `VVMUX_TEST_BIN`, and
+`VYU_TEST_MEDIA`). The overlay test also needs the SDK's Python virtual environment,
 built Python and Node bindings, Node on `PATH`, and a LuaJIT runtime with its matching
 native SDK module. See the SDK's `docs/OVERLAYS.md` binding validation instructions.
 

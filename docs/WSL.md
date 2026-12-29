@@ -1,6 +1,6 @@
 # Playing media from WSL in Vivido or Vivida on Windows
 
-If a Linux build of `vivi` reports `Connection refused (os error 111)` inside a WSL pane,
+If a Linux build of `vyu` reports `Connection refused (os error 111)` inside a WSL pane,
 check whether WSL 2 is using NAT. Vivido and Vivida listen for Vivid connections on Windows
 loopback and pass the address to the pane through `VIVID_ENDPOINT_CONTROL`. Under NAT,
 `127.0.0.1` inside WSL reaches the Linux VM. Mirrored networking lets the same address reach
@@ -58,10 +58,10 @@ enable the setting manually.
 
 4. Open a **new WSL pane in Vivido or Vivida** and run `wslinfo --networking-mode`.
    Once it prints `mirrored`, retry playback. For the sample video, run this from the
-   `vivi/` checkout:
+   `vyu/` checkout:
 
    ```sh
-   ./target/release/vivi ../medias/test_pattern.mp4
+   ./target/release/vyu ../medias/test_pattern.mp4
    ```
 
 For platform requirements and configuration details, see Microsoft's guides to

@@ -9,7 +9,7 @@ fn built_test_binary(variable: &str, name: &str) -> std::ffi::OsString {
 
 /// Portable AV1/Opus media long enough for every seek and resume below.
 fn playback_test_media() -> std::ffi::OsString {
-    test_prerequisite("VIVI_TEST_MEDIA", &["medias/under_attack.webm".into()])
+    test_prerequisite("VYU_TEST_MEDIA", &["medias/under_attack.webm".into()])
 }
 
 #[cfg(unix)]
@@ -18,15 +18,15 @@ mod process_playback {
     use std::io::Write;
     use std::process::{Child, Command, Stdio};
 
-    // The child sees an actual terminal, so Space/q use vivi's production keyboard queue.
+    // The child sees an actual terminal, so Space/q use vyu's production keyboard queue.
     // No automation endpoint or existing user window is involved. Output is bounded and
     // retained only for failure diagnostics; authenticated media uses separate sockets.
     const PTY_DRIVER: &str = r#"
 import os, pty, select, struct, subprocess, sys, termios, fcntl, tempfile, json, shlex
 # Short `/tmp` root: vvmux's session socket lives in the runtime directory and must fit `sun_path`.
 directory = tempfile.TemporaryDirectory(prefix='vvp-', dir='/tmp')
-argv = [os.environ['VIVI_TEST_BIN'], os.environ['VIVI_TEST_MEDIA']]
-mux = os.environ.get('VIVI_TEST_USE_MUX') == '1'
+argv = [os.environ['VYU_TEST_BIN'], os.environ['VYU_TEST_MEDIA']]
+mux = os.environ.get('VYU_TEST_USE_MUX') == '1'
 if mux:
     os.environ['XDG_RUNTIME_DIR'] = directory.name
     os.environ['XDG_STATE_HOME'] = directory.name + '/state'
@@ -84,15 +84,15 @@ finally:
             let mut command = Command::new("python3");
             command
                 .args(["-c", PTY_DRIVER])
-                .env("VIVI_TEST_BIN", built_test_binary("VIVI_TEST_BIN", "vivi"))
-                .env("VIVI_TEST_MEDIA", playback_test_media())
+                .env("VYU_TEST_BIN", built_test_binary("VYU_TEST_BIN", "vyu"))
+                .env("VYU_TEST_MEDIA", playback_test_media())
                 .env("VIVID_ENDPOINT_CONTROL", service.control_endpoint())
                 .env("VIVID_ENDPOINT_REALTIME", service.control_endpoint())
                 .env("VIVID_ENDPOINT_BULK", service.control_endpoint())
                 .env("VIVID_ROOT_SECRET", service.root_secret())
                 .env("TERM", "xterm-256color")
                 .env("TMUX", "playback-test")
-                .env("VIVI_TEST_USE_MUX", if mux { "1" } else { "0" })
+                .env("VYU_TEST_USE_MUX", if mux { "1" } else { "0" })
                 .env_remove("VIVID_REMOTE")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
@@ -173,8 +173,8 @@ finally:
     }
 
     #[test]
-    #[ignore = "requires a built vivi and Python 3; real native media acceptance"]
-    fn native_vivi_pause_quit_relaunch() {
+    #[ignore = "requires a built vyu and Python 3; real native media acceptance"]
+    fn native_vyu_pause_quit_relaunch() {
         let service = VividService::start_with_wake(test_geometry(), Arc::new(|_| {})).unwrap();
         service.shared.clocked_test_audio.store(true, Ordering::SeqCst);
         for _ in 0..3 {
@@ -209,8 +209,8 @@ finally:
     }
 
     #[test]
-    #[ignore = "requires a built vivi and vvmux, and Python 3"]
-    fn vvmux_vivi_pause_quit_relaunch() {
+    #[ignore = "requires a built vyu and vvmux, and Python 3"]
+    fn vvmux_vyu_pause_quit_relaunch() {
         let service = VividService::start_with_wake(test_geometry(), Arc::new(|_| {})).unwrap();
         service.shared.clocked_test_audio.store(true, Ordering::SeqCst);
         let mut player = Player::start(&service, true);
@@ -267,7 +267,7 @@ mod windows_process_playback {
     impl TestMux {
         fn start(service: &VividService, second_tab: bool) -> Self {
             let binary = PathBuf::from(built_test_binary("VVMUX_TEST_BIN", "vvmux"));
-            let vivi = built_test_binary("VIVI_TEST_BIN", "vivi").to_string_lossy().into_owned();
+            let vyu = built_test_binary("VYU_TEST_BIN", "vyu").to_string_lossy().into_owned();
             let media = playback_test_media().to_string_lossy().into_owned();
             let directory = tempfile::tempdir().unwrap();
             let name = format!(
@@ -281,11 +281,11 @@ mod windows_process_playback {
             std::fs::write(
                 &script,
                 if second_tab {
-                    format!("& {} {}", ps_quote(&vivi), ps_quote(&media))
+                    format!("& {} {}", ps_quote(&vyu), ps_quote(&media))
                 } else {
                     format!(
                         "1..3 | ForEach-Object {{ & {} {} }}",
-                        ps_quote(&vivi),
+                        ps_quote(&vyu),
                         ps_quote(&media)
                     )
                 },
@@ -454,8 +454,8 @@ mod windows_process_playback {
     }
 
     #[test]
-    #[ignore = "requires a built vivi and vvmux; isolated ConPTY acceptance"]
-    fn windows_vvmux_vivi_pause_quit_relaunch() {
+    #[ignore = "requires a built vyu and vvmux; isolated ConPTY acceptance"]
+    fn windows_vvmux_vyu_pause_quit_relaunch() {
         let service = VividService::start_with_wake(test_geometry(), Arc::new(|_| {})).unwrap();
         service.shared.clocked_test_audio.store(true, Ordering::SeqCst);
         let mut player = TestMux::start(&service, false);
@@ -489,16 +489,16 @@ mod windows_process_playback {
     }
 
     #[test]
-    #[ignore = "requires a built vivi and vvmux; isolated ConPTY acceptance"]
-    fn windows_vvmux_vivi_hide_resume_and_seek() {
+    #[ignore = "requires a built vyu and vvmux; isolated ConPTY acceptance"]
+    fn windows_vvmux_vyu_hide_resume_and_seek() {
         // The long hide is the point: it outlasts every 30-second producer and relay timeout, so a
         // hidden stall misread as failure exits here. The short one only repeats the cycle.
         exercise_hide_resume_and_seek(&[2, 45]);
     }
 
     #[test]
-    #[ignore = "requires a built vivi and vvmux; isolated ConPTY acceptance"]
-    fn windows_vvmux_vivi_paused_tab_return() {
+    #[ignore = "requires a built vyu and vvmux; isolated ConPTY acceptance"]
+    fn windows_vvmux_vyu_paused_tab_return() {
         exercise_hide_resume_and_seek(&[]);
     }
 
