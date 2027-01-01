@@ -1,6 +1,7 @@
 #[cfg(all(feature = "test-util", target_os = "macos"))]
 mod overlay_stream_check;
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 #[cfg(any(unix, windows))]
@@ -11,7 +12,8 @@ use std::time::Instant;
 
 use parking_lot::Mutex;
 use pollster::block_on;
-use vello::peniko::Color;
+use vello::kurbo::{Affine, Rect};
+use vello::peniko::{Color, Fill, Gradient};
 use vello::util::{RenderContext, RenderSurface};
 use vello::{AaConfig, AaSupport, RenderParams, Renderer, RendererOptions, Scene};
 use winit::dpi::{PhysicalPosition, PhysicalSize};
@@ -1349,6 +1351,7 @@ impl SceneRenderer {
     ) -> Result<(), Error> {
         let params =
             RenderParams { base_color, width, height, antialiasing_method: AaConfig::Msaa8 };
+        let scene = &*keep_shared_atlas(scene);
 
         #[cfg(not(feature = "vello-bump-probe"))]
         {
@@ -1764,6 +1767,26 @@ fn surface_alpha_mode(alpha_modes: &[wgpu::CompositeAlphaMode]) -> wgpu::Composi
         .unwrap_or(wgpu::CompositeAlphaMode::Auto)
 }
 
+/// Keep the image atlas that windows share through a scene that needs nothing from it.
+///
+/// For a scene without text, images, or gradients, Vello 0.12 reports an empty atlas and replaces
+/// the shared texture with it, yet still counts every cached image as uploaded. Other windows would
+/// then lose their images for good. A gradient outside of the target makes it report the real one.
+fn keep_shared_atlas(scene: &Scene) -> Cow<'_, Scene> {
+    if !scene.encoding().resources.patches.is_empty() {
+        return Cow::Borrowed(scene);
+    }
+    let mut scene = scene.clone();
+    scene.fill(
+        Fill::NonZero,
+        Affine::IDENTITY,
+        &Gradient::new_linear((-2.0, 0.0), (-1.0, 0.0)).with_stops([Color::BLACK, Color::WHITE]),
+        None,
+        &Rect::new(-2.0, -2.0, -1.0, -1.0),
+    );
+    Cow::Owned(scene)
+}
+
 /// Convert Vello's straight-alpha surface blit into the premultiplied form that
 /// DirectComposition and premultiplied-only Wayland/X11 surfaces expect.
 fn premultiply_blend_state() -> wgpu::BlendState {
@@ -2152,6 +2175,52 @@ mod tests {
         assert!(first.render(&Scene::new(), Color::BLACK).expect("first recovered frame"));
         assert!(second.render(&Scene::new(), Color::BLACK).expect("second recovered frame"));
         shutdown_window_render_context();
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_window_without_images_leaves_those_of_other_windows_in_the_shared_atlas() {
+        let _gpu = gpu_lock();
+        let size = PhysicalSize::new(32, 16);
+        let Ok(mut pictured) = SceneRenderer::new(RenderSource::Offscreen, size, false) else {
+            eprintln!("Skipping shared atlas test: no wgpu adapter");
+            return;
+        };
+        let mut plain = SceneRenderer::new(RenderSource::Offscreen, size, false).expect("plain");
+        assert!(Rc::ptr_eq(&pictured.renderer, &plain.renderer));
+
+        let mut picture = Scene::new();
+        picture.draw_image(
+            &vello::peniko::ImageData {
+                data: [0, 255, 0, 255].repeat(32 * 16).into(),
+                format: vello::peniko::ImageFormat::Rgba8,
+                alpha_type: vello::peniko::ImageAlphaType::Alpha,
+                width: size.width,
+                height: size.height,
+            },
+            kurbo::Affine::IDENTITY,
+        );
+        let mut shape = Scene::new();
+        shape.fill(
+            vello::peniko::Fill::NonZero,
+            kurbo::Affine::IDENTITY,
+            Color::WHITE,
+            None,
+            &kurbo::Rect::new(0.0, 0.0, 8.0, 8.0),
+        );
+        for other in [Scene::new(), shape] {
+            pictured.render(&picture, Color::BLACK).expect("picture");
+            plain.render(&other, Color::BLACK).expect("plain frame");
+            pictured.render(&picture, Color::BLACK).expect("picture again");
+            let readback = pictured.begin_screenshot().expect("screenshot");
+            let pixels = loop {
+                if let Some(pixels) = pictured.poll_screenshot(&readback).expect("readback") {
+                    break pixels;
+                }
+            };
+            let center = (8 * 32 + 16) * 4;
+            assert_eq!(&pixels.bytes[center..center + 4], &[0, 255, 0, 255]);
+        }
     }
 
     /// Render a solid frame with no windowing system and read the pixels back.
