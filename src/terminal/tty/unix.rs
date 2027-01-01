@@ -997,7 +997,12 @@ mod shell_integration_tests {
         let mut env: HashMap<String, String> =
             env.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect();
         env.insert("HOME".into(), home.to_str().unwrap().into());
-        env.insert("TERM".into(), "xterm-256color".into());
+        env.entry("TERM".into()).or_insert_with(|| "xterm-256color".into());
+        // The process environment may name the scripts of a Vivido these tests run inside.
+        env.insert(
+            shell_integration::DIRECTORY_ENV.into(),
+            scripts.path().to_str().unwrap().into(),
+        );
         let options = Options {
             shell: Some(Shell::new(program.to_str().unwrap().into(), Vec::new())),
             working_directory: Some(home.to_owned()),
@@ -1221,5 +1226,88 @@ mod shell_integration_tests {
             ),
             "{reports:?}"
         );
+    }
+
+    /// Run `lines` under `TERM=vivido` with a `top` on `PATH` that reports its `TERM` and arguments.
+    #[cfg(target_os = "macos")]
+    fn run_with_top(program: &str, files: &[(&str, &str)], lines: &[&str]) -> Option<String> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let Some(program) = find(program) else {
+            eprintln!("skipped: no {program} on PATH");
+            return None;
+        };
+        let home = home(files);
+        let top = home.path().join("bin/top");
+        fs::create_dir(top.parent().unwrap()).unwrap();
+        fs::write(&top, "#!/bin/sh\necho \"top saw [$TERM] [$*]\"\n").unwrap();
+        fs::set_permissions(&top, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:/usr/bin:/bin", top.parent().unwrap().display());
+        let config = home.path().join(".config");
+        let env = [
+            ("PATH", path.as_str()),
+            ("TERM", "vivido"),
+            ("XDG_CONFIG_HOME", config.to_str().unwrap()),
+        ];
+        Some(run(&program, home.path(), &env, lines).1)
+    }
+
+    /// The setuid `/usr/bin/top` finds only system terminfo entries, which never include Vivido's.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn zsh_gives_top_a_system_terminal_name() {
+        let prompt = "PROMPT='READY> '\n";
+        let aliased = format!("{prompt}alias top='top -u'\n");
+        let lines = ["top -o cpu", "echo \"shell has [$TERM]\""];
+        let Some(output) = run_with_top("zsh", &[(".zshrc", &aliased)], &lines) else { return };
+        assert!(output.contains("top saw [xterm-256color] [-u -o cpu]"), "{output:?}");
+        assert!(output.contains("shell has [vivido]"), "{output:?}");
+
+        // Another terminal name, such as one from `[env]`, is the user's choice.
+        let output = run_with_top("zsh", &[(".zshrc", prompt)], &["TERM=ansi; top"]).unwrap();
+        assert!(output.contains("top saw [ansi] []"), "{output:?}");
+
+        let defined = format!("{prompt}top() {{ echo \"my own $TERM\" }}\n");
+        let output = run_with_top("zsh", &[(".zshrc", &defined)], &["top"]).unwrap();
+        assert!(output.contains("my own vivido"), "{output:?}");
+    }
+
+    /// The setuid `/usr/bin/top` finds only system terminfo entries, which never include Vivido's.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn fish_gives_top_a_system_terminal_name() {
+        let config = (".config/fish/config.fish", "function fish_prompt; echo -n 'READY> '; end\n");
+        let lines = ["top -o cpu", "echo \"shell has [$TERM]\""];
+        let Some(output) = run_with_top("fish", &[config], &lines) else { return };
+        assert!(output.contains("top saw [xterm-256color] [-o cpu]"), "{output:?}");
+        assert!(output.contains("shell has [vivido]"), "{output:?}");
+
+        let output = run_with_top("fish", &[config], &["set -gx TERM ansi; top"]).unwrap();
+        assert!(output.contains("top saw [ansi] []"), "{output:?}");
+
+        // fish loads this file only on the first use, so Vivido's must not take the name first.
+        let defined =
+            (".config/fish/functions/top.fish", "function top; echo \"my own $TERM\"; end\n");
+        let output = run_with_top("fish", &[config, defined], &["top"]).unwrap();
+        assert!(output.contains("my own vivido"), "{output:?}");
+    }
+
+    /// Apple's bash never loads the script by itself, but `~/.bashrc` may.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bash_gives_top_a_system_terminal_name() {
+        let load = "PS1='READY> '\n. \"$VIVIDO_SHELL_INTEGRATION_DIR/bash/vivido.bash\"\n";
+        let aliased = format!("alias top='top -u'\n{load}");
+        let lines = ["top -o cpu", "echo \"shell has [$TERM]\""];
+        let Some(output) = run_with_top("bash", &[(".bashrc", &aliased)], &lines) else { return };
+        assert!(output.contains("top saw [xterm-256color] [-u -o cpu]"), "{output:?}");
+        assert!(output.contains("shell has [vivido]"), "{output:?}");
+
+        let output = run_with_top("bash", &[(".bashrc", load)], &["TERM=ansi; top"]).unwrap();
+        assert!(output.contains("top saw [ansi] []"), "{output:?}");
+
+        let defined = format!("top() {{ echo \"my own $TERM\"; }}\n{load}");
+        let output = run_with_top("bash", &[(".bashrc", &defined)], &["top"]).unwrap();
+        assert!(output.contains("my own vivido"), "{output:?}");
     }
 }

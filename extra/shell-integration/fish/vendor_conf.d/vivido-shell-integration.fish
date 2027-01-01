@@ -2,7 +2,7 @@
 #
 # Reports the prompt and command lifecycle with OSC 133 (A prompt, C command, D finish) and the
 # working directory with OSC 7, so Vivido can wait for prompts, time commands, and open new
-# terminals where you are. fish 4 reports both itself, so there this file only tidies up.
+# terminals where you are. fish 4 reports both itself. Also makes `top` start on macOS.
 #
 # Vivido puts this directory first in XDG_DATA_DIRS, and fish runs every vendor_conf.d file it
 # finds there. To load the file by hand instead, add this to ~/.config/fish/config.fish:
@@ -21,6 +21,20 @@ if set -q VIVIDO_FISH_INJECT
 end
 
 status is-interactive; or exit
+
+# macOS installs top setuid root, so ncurses ignores TERMINFO and ~/.terminfo there and looks only
+# in the system database, which is read-only and has no vivido entry. Give top, and nothing else, a
+# name it finds. The env keeps the change out of this shell.
+if test -u /usr/bin/top; and not functions -q top
+    function top --description 'Display processes'
+        if string match -q 'vivido*' -- "$TERM"
+            command env TERM=xterm-256color top $argv
+        else
+            command top $argv
+        end
+    end
+end
+
 set -q __vivido_hooked; and exit
 test (string match -r '^\d+' -- $version) -ge 4; and exit
 set -g __vivido_hooked 1

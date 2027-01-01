@@ -78,7 +78,7 @@ where you are. Your startup files are never edited, and every one of them still 
   `.zshenv`; the hooks go in at the first prompt, after `.zshrc` and its themes. An `/etc/zshenv`
   that sets `ZDOTDIR` itself bypasses this.
 - **fish** finds a `vendor_conf.d` file through `XDG_DATA_DIRS`, which restores the variable. fish
-  4 reports all of this itself, so the file only acts on fish 3.
+  4 reports all of this itself, so there the file only adds the `top` function described below.
 - **PowerShell** on Windows wraps the prompt your profile left behind, and PSReadLine's line reader
   for the command mark.
 
@@ -91,6 +91,12 @@ scripts from `$VIVIDO_SHELL_INTEGRATION_DIR`:
 # ~/.zshrc
 [[ -n $VIVIDO_SHELL_INTEGRATION_DIR ]] && source "$VIVIDO_SHELL_INTEGRATION_DIR/zsh/vivido-integration.zsh"
 ```
+
+On macOS the bash, zsh, and fish scripts also define a `top` function, unless you have one, that
+runs `top` with `TERM=xterm-256color`. `/usr/bin/top` is setuid root, so it ignores `TERMINFO` and
+`~/.terminfo` and accepts only the terminals in the read-only system database; under `TERM=vivido`
+it stops with `Error opening terminal: vivido`. Where the function is not loaded, such as in a
+script, macOS's `/bin/bash`, or `vivido -e top`, run `TERM=xterm-256color top` yourself.
 
 IPC `inspect` names the integrated shell as `shell_integration`, or `null` when Vivido loaded none,
 so automation can tell "no prompt yet" from "no prompt will ever be reported". Turn it off with

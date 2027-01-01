@@ -2,7 +2,7 @@
 #
 # Reports the prompt and command lifecycle with OSC 133 (A prompt, B input, C command, D finish)
 # and the working directory with OSC 7, so Vivido can wait for prompts, time commands, and open
-# new terminals where you are.
+# new terminals where you are. Also makes `top` start on macOS.
 #
 # Vivido loads this file itself through its own .zshenv. To load it by hand instead, for example
 # in a zsh that Vivido did not start, add this to ~/.zshrc:
@@ -62,6 +62,18 @@ _vivido_install() {
     builtin typeset -ga preexec_functions chpwd_functions
     preexec_functions+=(_vivido_preexec)
     chpwd_functions+=(_vivido_report_cwd)
+    # macOS installs top setuid root, so ncurses ignores TERMINFO and ~/.terminfo there and looks
+    # only in the system database, which is read-only and has no vivido entry. Give top, and
+    # nothing else, a name it finds. The env keeps the change out of this shell.
+    if [[ -u /usr/bin/top ]] && (( ! ${+functions[top]} )); then
+        function top {
+            if [[ $TERM == vivido* ]]; then
+                command env TERM=xterm-256color top "$@"
+            else
+                command top "$@"
+            fi
+        }
+    fi
     builtin unfunction _vivido_install
     # zsh does not call a function added to the list it is walking; mark this prompt now. A hook
     # from .zshrc that runs after this one and rebuilds PS1 drops the first input mark, but A

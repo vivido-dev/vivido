@@ -2,7 +2,7 @@
 #
 # Reports the prompt and command lifecycle with OSC 133 (A prompt, B input, C command, D finish)
 # and the working directory with OSC 7, so Vivido can wait for prompts, time commands, and open
-# new terminals where you are.
+# new terminals where you are. Also makes `top` start on macOS.
 #
 # Vivido loads this file itself: it starts bash in POSIX mode with ENV naming this file, and the
 # file then runs the startup files bash would normally have read. To load it by hand instead, for
@@ -54,6 +54,19 @@ if [[ -n ${VIVIDO_BASH_INJECT-} ]]; then
         [[ -r $__vivido_file ]] && builtin source "$__vivido_file"
     fi
     builtin unset __vivido_file __vivido_flags VIVIDO_BASH_RCFILE
+fi
+
+# macOS installs top setuid root, so ncurses ignores TERMINFO and ~/.terminfo there and looks only
+# in the system database, which is read-only and has no vivido entry. Give top, and nothing else, a
+# name it finds. The env keeps the change out of this shell.
+if [[ -u /usr/bin/top ]] && ! builtin declare -F top >/dev/null; then
+    function top {
+        if [[ ${TERM-} == vivido* ]]; then
+            command env TERM=xterm-256color top "$@"
+        else
+            command top "$@"
+        fi
+    }
 fi
 
 # PS0, which marks the start of a command, arrived in bash 4.4.
