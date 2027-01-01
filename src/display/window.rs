@@ -108,6 +108,27 @@ pub struct EmbeddedInputState {
     pub ime_cursor_area: Option<(PhysicalPosition<f64>, PhysicalSize<f64>)>,
 }
 
+/// Input-method rectangle a host last gave its native window.
+///
+/// A Wayland desktop answers every update with an event. A host that sends an unchanged
+/// rectangle after each event therefore never goes idle.
+#[derive(Debug, Default)]
+pub struct HostImeArea(Cell<Option<(PhysicalPosition<f64>, PhysicalSize<f64>)>>);
+
+impl HostImeArea {
+    /// Records the rectangle and returns whether the native window needs it.
+    #[must_use]
+    pub fn update(&self, position: PhysicalPosition<f64>, size: PhysicalSize<f64>) -> bool {
+        let area = Some((position, size));
+        self.0.replace(area) != area
+    }
+
+    /// Forgets the rectangle. Call this on `Ime::Enabled`, when the desktop has none.
+    pub fn reset(&self) {
+        self.0.set(None);
+    }
+}
+
 /// Next identifier handed to a headless window.
 ///
 /// The counter starts with the high bit set so a synthesized id can never collide with one minted
@@ -1339,6 +1360,18 @@ impl std::fmt::Debug for Window {
 mod tests {
     use super::*;
     use crate::terminal::index::Column;
+
+    #[test]
+    fn host_sends_an_ime_area_once_until_it_moves_or_text_input_restarts() {
+        let sent = HostImeArea::default();
+        let (position, size) = (PhysicalPosition::new(8., 16.), PhysicalSize::new(20., 20.));
+        assert!(sent.update(position, size));
+        assert!(!sent.update(position, size));
+        assert!(sent.update(PhysicalPosition::new(18., 16.), size));
+        assert!(sent.update(position, size));
+        sent.reset();
+        assert!(sent.update(position, size));
+    }
 
     #[test]
     fn overlay_ime_area_survives_terminal_draws_and_restores_latest_terminal_caret() {

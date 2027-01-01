@@ -200,6 +200,8 @@ impl std::error::Error for Error {}
 
 #[cfg(all(feature = "gpu-sharing", target_os = "linux"))]
 mod linux_export;
+#[cfg(all(feature = "test-util", feature = "gpu-sharing", target_os = "linux"))]
+pub use linux_export::HeldExport;
 #[cfg(all(feature = "gpu-sharing", target_os = "linux"))]
 type CachedRenderer = linux_export::DeviceResource<Renderer>;
 #[cfg(all(feature = "gpu-sharing", target_os = "linux"))]
@@ -245,6 +247,8 @@ pub struct SceneRenderer {
     corner_radius: f32,
     #[cfg(all(feature = "gpu-sharing", target_os = "linux"))]
     queued_source: RefCell<std::sync::Weak<()>>,
+    #[cfg(all(any(test, feature = "test-util"), feature = "gpu-sharing", target_os = "linux"))]
+    hold_next_export: RefCell<Option<std::sync::mpsc::SyncSender<linux_export::HeldExport>>>,
     render_target: OwnedTarget,
     /// Size of `render_target`, which is also the surface size when there is a surface.
     target_size: PhysicalSize<u32>,
@@ -661,6 +665,12 @@ impl SceneRenderer {
             corner_radius: 0.0,
             #[cfg(all(feature = "gpu-sharing", target_os = "linux"))]
             queued_source: RefCell::default(),
+            #[cfg(all(
+                any(test, feature = "test-util"),
+                feature = "gpu-sharing",
+                target_os = "linux"
+            ))]
+            hold_next_export: RefCell::default(),
             render_target,
             target_size,
             has_rendered_frame: false,
@@ -1111,6 +1121,16 @@ impl SceneRenderer {
         self.gpu_health.failed()
     }
 
+    /// Sends `held` a handle after the next export submits its copy. The copy signals its
+    /// consumer, and later work on this renderer's queue runs, when that handle drops.
+    #[cfg(all(feature = "test-util", feature = "gpu-sharing", target_os = "linux"))]
+    pub(crate) fn hold_next_export_for_test(
+        &self,
+        held: std::sync::mpsc::SyncSender<linux_export::HeldExport>,
+    ) {
+        self.hold_next_export.replace(Some(held));
+    }
+
     /// Queues a DX12 copy for a Windows host using a D3D11 consumer device.
     ///
     /// # Errors
@@ -1495,6 +1515,19 @@ fn create_renderer(device: &wgpu::Device) -> Result<Renderer, vello::Error> {
     )
 }
 
+/// Chooses how a window hands frames to the desktop.
+///
+/// FIFO makes the next acquire wait until a Wayland desktop releases an older image. That
+/// wait runs on the event loop, and GNOME can hold an image for over a second, which stalls
+/// input and IPC. The frame timer already paces drawing, and mailbox does not tear.
+fn window_present_mode(supported: &[wgpu::PresentMode]) -> wgpu::PresentMode {
+    if cfg!(target_os = "linux") && supported.contains(&wgpu::PresentMode::Mailbox) {
+        wgpu::PresentMode::Mailbox
+    } else {
+        wgpu::PresentMode::AutoVsync
+    }
+}
+
 fn create_window_surface(
     state: &mut SharedRenderState,
     surface: wgpu::Surface<'static>,
@@ -1524,7 +1557,7 @@ fn create_window_surface(
         color_space: wgpu::SurfaceColorSpace::Auto,
         width,
         height,
-        present_mode: wgpu::PresentMode::AutoVsync,
+        present_mode: window_present_mode(&capabilities.present_modes),
         desired_maximum_frame_latency: 2,
         alpha_mode,
         view_formats: Vec::new(),
@@ -1842,7 +1875,8 @@ mod tests {
         Error, RenderSource, SceneRenderer, SharedRenderContext, clamp_render_size,
         embedded_copy_extent, frame_copy_regions, gpu_test_lock as gpu_lock, offscreen_device,
         premultiply_blend_state, retire_window_render_context, screenshot_layout,
-        shutdown_window_render_context, surface_alpha_mode, window_render_context,
+        shutdown_window_render_context, surface_alpha_mode, window_present_mode,
+        window_render_context,
     };
     use std::rc::Rc;
 
@@ -1851,6 +1885,15 @@ mod tests {
     use vello::wgpu::CompositeAlphaMode;
     use vello::{Scene, kurbo};
     use winit::dpi::{PhysicalPosition, PhysicalSize};
+
+    #[test]
+    fn a_linux_window_never_waits_for_the_desktop_to_release_an_image() {
+        use vello::wgpu::PresentMode::{AutoVsync, Fifo, Immediate, Mailbox};
+        let preferred = if cfg!(target_os = "linux") { Mailbox } else { AutoVsync };
+        assert_eq!(window_present_mode(&[Fifo, Immediate, Mailbox]), preferred);
+        // Tearing is not an acceptable substitute where mailbox is missing.
+        assert_eq!(window_present_mode(&[Fifo, Immediate]), AutoVsync);
+    }
 
     /// Measure what a full-screen terminal actually asks of Vello's bump allocators.
     ///
