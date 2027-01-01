@@ -480,6 +480,29 @@ impl WindowContext {
         self.terminal.lock().exit();
     }
 
+    /// Stop everything started in this terminal, by force if it outlives `grace`.
+    ///
+    /// Closing a terminal only hangs up its jobs, and a job may ignore that or run in the
+    /// background. Call this together with [`Self::request_close`] when the user asked for those
+    /// to end too, and join the returned thread before the process exits. A program that started a
+    /// session of its own, such as a `tmux` server, has left the terminal and is not stopped.
+    ///
+    /// Returns `None` where there is nothing to wait for. That includes Windows, where closing the
+    /// pseudoconsole already ends every process attached to it.
+    pub fn kill_session(&self, grace: Duration) -> Option<std::thread::JoinHandle<()>> {
+        #[cfg(unix)]
+        {
+            crate::terminal::tty::session_kill::kill_session(self.shell_pid, grace)
+                .inspect_err(|error| log::warn!("Cannot stop the terminal's processes: {error}"))
+                .ok()
+        }
+        #[cfg(windows)]
+        {
+            let _ = grace;
+            None
+        }
+    }
+
     pub(crate) fn acknowledge_vivid_frame(&mut self) {
         self.vivid_service.acknowledge_frame_wake();
         self.display.mark_vivid_frame();

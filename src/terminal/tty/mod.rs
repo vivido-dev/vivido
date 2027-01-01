@@ -30,6 +30,8 @@ pub(crate) fn test_input_restriction() -> bool {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[doc(inline)]
 pub use input_arbiter::{InputDrainStatus, InputPeer};
+#[cfg(unix)]
+pub(crate) mod session_kill;
 #[cfg(not(windows))]
 pub mod shell_integration;
 #[cfg(not(windows))]
