@@ -1512,6 +1512,19 @@ fn create_renderer(device: &wgpu::Device) -> Result<Renderer, vello::Error> {
     )
 }
 
+/// Chooses how a window hands frames to the desktop.
+///
+/// FIFO makes the next acquire wait until a Wayland desktop releases an older image. That
+/// wait runs on the event loop, and GNOME can hold an image for over a second, which stalls
+/// input and IPC. The frame timer already paces drawing, and mailbox does not tear.
+fn window_present_mode(supported: &[wgpu::PresentMode]) -> wgpu::PresentMode {
+    if cfg!(target_os = "linux") && supported.contains(&wgpu::PresentMode::Mailbox) {
+        wgpu::PresentMode::Mailbox
+    } else {
+        wgpu::PresentMode::AutoVsync
+    }
+}
+
 fn create_window_surface(
     state: &mut SharedRenderState,
     surface: wgpu::Surface<'static>,
@@ -1541,7 +1554,7 @@ fn create_window_surface(
         color_space: wgpu::SurfaceColorSpace::Auto,
         width,
         height,
-        present_mode: wgpu::PresentMode::AutoVsync,
+        present_mode: window_present_mode(&capabilities.present_modes),
         desired_maximum_frame_latency: 2,
         alpha_mode,
         view_formats: Vec::new(),
@@ -1839,7 +1852,8 @@ mod tests {
         Error, RenderSource, SceneRenderer, SharedRenderContext, clamp_render_size,
         embedded_copy_extent, frame_copy_regions, gpu_test_lock as gpu_lock, offscreen_device,
         premultiply_blend_state, retire_window_render_context, screenshot_layout,
-        shutdown_window_render_context, surface_alpha_mode, window_render_context,
+        shutdown_window_render_context, surface_alpha_mode, window_present_mode,
+        window_render_context,
     };
     use std::rc::Rc;
 
@@ -1848,6 +1862,15 @@ mod tests {
     use vello::wgpu::CompositeAlphaMode;
     use vello::{Scene, kurbo};
     use winit::dpi::{PhysicalPosition, PhysicalSize};
+
+    #[test]
+    fn a_linux_window_never_waits_for_the_desktop_to_release_an_image() {
+        use vello::wgpu::PresentMode::{AutoVsync, Fifo, Immediate, Mailbox};
+        let preferred = if cfg!(target_os = "linux") { Mailbox } else { AutoVsync };
+        assert_eq!(window_present_mode(&[Fifo, Immediate, Mailbox]), preferred);
+        // Tearing is not an acceptable substitute where mailbox is missing.
+        assert_eq!(window_present_mode(&[Fifo, Immediate]), AutoVsync);
+    }
 
     /// Measure what a full-screen terminal actually asks of Vello's bump allocators.
     ///
