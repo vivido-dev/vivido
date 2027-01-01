@@ -53,7 +53,9 @@ owner's queue.
 
 `WindowContext::set_host_scale_factor` updates native fonts and geometry from a
 validated scale. `host_ime_cursor_area` exposes the cached terminal/overlay editor
-rectangle for host candidate placement. `presented_frame_sequence` lets hosts
+rectangle for host candidate placement. A host that forwards it after each event
+must skip unchanged values, or a Wayland desktop's replies keep both busy. Use
+`HostImeArea` for this. `presented_frame_sequence` lets hosts
 skip unnecessary readback of unchanged frames.
 
 The off-by-default `gpu-sharing` feature adds macOS

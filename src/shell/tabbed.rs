@@ -8,11 +8,11 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
-#[cfg(target_os = "linux")]
-use winit::event::TouchPhase;
 use winit::event::{
     ElementState, Event as WinitEvent, KeyEvent, MouseButton, StartCause, WindowEvent,
 };
+#[cfg(target_os = "linux")]
+use winit::event::{Ime, TouchPhase};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId};
@@ -26,6 +26,8 @@ use crate::cli::WindowOptions;
 use crate::config::UiConfig;
 use crate::config::window::Decorations;
 use crate::display::renderer::EmbeddedFramePlacement;
+#[cfg(target_os = "linux")]
+use crate::display::window::HostImeArea;
 use crate::event::{Event, Processor};
 use crate::host::{IpcError, IpcRequest};
 
@@ -78,6 +80,8 @@ pub struct TabbedApplication {
     pointer_capture: bool,
     #[cfg(target_os = "linux")]
     touch_capture: std::collections::HashSet<u64>,
+    #[cfg(target_os = "linux")]
+    ime_area: HostImeArea,
 }
 
 impl std::fmt::Debug for TabbedApplication {
@@ -121,6 +125,8 @@ impl TabbedApplication {
             pointer_capture: false,
             #[cfg(target_os = "linux")]
             touch_capture: std::collections::HashSet::new(),
+            #[cfg(target_os = "linux")]
+            ime_area: HostImeArea::default(),
         }
     }
 
@@ -956,6 +962,9 @@ impl TabbedApplication {
 
     #[cfg(target_os = "linux")]
     fn route_linux_input(&mut self, event: WindowEvent) {
+        if matches!(event, WindowEvent::Ime(Ime::Enabled)) {
+            self.ime_area.reset();
+        }
         let Some(active) = self.tabs.active_window() else { return };
         let translated = match event {
             WindowEvent::CursorMoved { device_id, position } => {
@@ -1037,13 +1046,13 @@ impl TabbedApplication {
         }
         chrome.set_ime_allowed(state.ime_allowed);
         if let Some((position, size)) = state.ime_cursor_area {
-            chrome.set_ime_cursor_area(
-                PhysicalPosition::new(
-                    position.x + f64::from(self.layout.content.x),
-                    position.y + f64::from(self.layout.content.y),
-                ),
-                size,
+            let position = PhysicalPosition::new(
+                position.x + f64::from(self.layout.content.x),
+                position.y + f64::from(self.layout.content.y),
             );
+            if self.ime_area.update(position, size) {
+                chrome.set_ime_cursor_area(position, size);
+            }
         }
     }
 
