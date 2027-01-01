@@ -77,9 +77,11 @@ until producer and consumer retirement. Pool `allocated()` includes idle slots,
 while `retained()` counts active leases.
 See the SDK's experimental GPU-sharing contract before integrating this API.
 
-On Linux, `gpu-sharing` adds `display.begin_linux_shared_frame(&pool)` for
+On Linux, `gpu-sharing` adds `display.begin_linux_shared_frame(&pool, finished)` for
 offscreen Vulkan terminals. It copies the entire rendered RGBA8 frame into a
 dedicated DMA-BUF and returns its allocation key and a pollable acquire ticket.
+Vivido calls `finished` once from its worker thread when the frame can be imported or was
+cancelled. Use it to wake the host instead of polling the ticket.
 Keep one `vivid_sdk::gpu_share::dmabuf::Pool` per terminal generation and share
 the host budget across panes. An export reserves two slots for the source
 texture and its DMA-BUF. Vivido submits the copy off the terminal thread and

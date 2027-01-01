@@ -198,6 +198,8 @@ impl std::error::Error for Error {}
 
 #[cfg(all(feature = "gpu-sharing", target_os = "linux"))]
 mod linux_export;
+#[cfg(all(feature = "test-util", feature = "gpu-sharing", target_os = "linux"))]
+pub use linux_export::HeldExport;
 #[cfg(all(feature = "gpu-sharing", target_os = "linux"))]
 type CachedRenderer = linux_export::DeviceResource<Renderer>;
 #[cfg(all(feature = "gpu-sharing", target_os = "linux"))]
@@ -243,6 +245,8 @@ pub struct SceneRenderer {
     corner_radius: f32,
     #[cfg(all(feature = "gpu-sharing", target_os = "linux"))]
     queued_source: RefCell<std::sync::Weak<()>>,
+    #[cfg(all(any(test, feature = "test-util"), feature = "gpu-sharing", target_os = "linux"))]
+    hold_next_export: RefCell<Option<std::sync::mpsc::SyncSender<linux_export::HeldExport>>>,
     render_target: OwnedTarget,
     /// Size of `render_target`, which is also the surface size when there is a surface.
     target_size: PhysicalSize<u32>,
@@ -659,6 +663,12 @@ impl SceneRenderer {
             corner_radius: 0.0,
             #[cfg(all(feature = "gpu-sharing", target_os = "linux"))]
             queued_source: RefCell::default(),
+            #[cfg(all(
+                any(test, feature = "test-util"),
+                feature = "gpu-sharing",
+                target_os = "linux"
+            ))]
+            hold_next_export: RefCell::default(),
             render_target,
             target_size,
             has_rendered_frame: false,
@@ -1107,6 +1117,16 @@ impl SceneRenderer {
             timeout: Some(std::time::Duration::from_secs(5)),
         });
         self.gpu_health.failed()
+    }
+
+    /// Sends `held` a handle after the next export submits its copy. The copy signals its
+    /// consumer, and later work on this renderer's queue runs, when that handle drops.
+    #[cfg(all(feature = "test-util", feature = "gpu-sharing", target_os = "linux"))]
+    pub(crate) fn hold_next_export_for_test(
+        &self,
+        held: std::sync::mpsc::SyncSender<linux_export::HeldExport>,
+    ) {
+        self.hold_next_export.replace(Some(held));
     }
 
     /// Queues a DX12 copy for a Windows host using a D3D11 consumer device.

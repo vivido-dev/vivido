@@ -537,6 +537,15 @@ impl Display {
         self.scene_renderer.destroy_gpu_device_for_test()
     }
 
+    /// Sends `held` a handle that keeps the next shared frame's GPU copy from completing.
+    #[cfg(all(feature = "test-util", feature = "gpu-sharing", target_os = "linux"))]
+    pub fn hold_next_gpu_export_for_test(
+        &self,
+        held: std::sync::mpsc::SyncSender<renderer::HeldExport>,
+    ) {
+        self.scene_renderer.hold_next_export_for_test(held);
+    }
+
     /// Identifies the current rendering generation within this terminal's lifetime.
     /// Returns `None` while its device is lost or the backing renderer is unavailable.
     #[cfg(all(feature = "gpu-sharing", target_os = "linux"))]
@@ -548,6 +557,8 @@ impl Display {
     /// Exports the last rendered terminal frame to a same-adapter Linux Vulkan host.
     ///
     /// A saturated pool yields `None`. Revoke the pool when its terminal generation changes.
+    /// `finished` runs once on another thread when a returned frame can be imported or was
+    /// cancelled, so an importer need not poll for the producer's fence.
     ///
     /// # Errors
     /// Returns an error when the frame is unavailable or native sharing fails.
@@ -555,6 +566,7 @@ impl Display {
     pub fn begin_linux_shared_frame(
         &self,
         pool: &vivid_sdk::gpu_share::dmabuf::Pool,
+        finished: impl FnOnce() + Send + 'static,
     ) -> Result<
         Option<(vivid_sdk::gpu_share::dmabuf::FrameKey, vivid_sdk::gpu_share::dmabuf::Pending)>,
         ScreenshotError,
@@ -562,7 +574,7 @@ impl Display {
         if self.renderer_unavailable {
             return Err(ScreenshotError::NoPresentedFrame);
         }
-        self.scene_renderer.begin_linux_shared_frame(pool)
+        self.scene_renderer.begin_linux_shared_frame(pool, finished)
     }
 
     /// Starts a private, same-adapter DX12 export from the last rendered terminal frame.
